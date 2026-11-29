@@ -311,6 +311,7 @@ async def on_ready():
     if not persistent_views_registered:
         bot.add_view(tickets.CreateTicketView())
         bot.add_view(tickets.CloseTicketView())
+        bot.add_view(boost.CloseTicketView())  # boost ticket Close button must survive restarts
         bot.add_view(key_panel.KeyPanelButtonView())
         persistent_views_registered = True
 

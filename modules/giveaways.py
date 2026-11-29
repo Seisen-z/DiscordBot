@@ -20,6 +20,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 from modules.utils import _as_int, load_json, save_json, GIVEAWAYS_FILE
+from modules.junkie_keys import create_key
 
 # ── Bot reference (set by register()) ────────────────────────────────────────
 _bot: discord.ext.commands.Bot | None = None
@@ -454,84 +455,15 @@ async def _collect_giveaway_entries(guild: discord.Guild, giveaway: dict) -> lis
 
 
 
+GIVEAWAY_KEY_DAYS = {"weekly": 7, "monthly": 30, "lifetime": None}
+
+
 async def _request_giveaway_key_from_webhook(key_tier: str) -> tuple[str | None, str | None]:
+    """Create a giveaway key through the Junkie REST API (name kept for existing callers)."""
     tier = _normalize_giveaway_key_tier(key_tier)
     if tier == "none":
         return None, "No key tier configured."
-
-    tier_webhook_url = _resolve_giveaway_webhook_url(tier)
-    if not tier_webhook_url:
-        return None, f"No webhook configured for tier '{tier}'."
-
-    fallback_webhook_url = str(os.getenv("WEBHOOK_URL") or "").strip()
-    webhook_secret = os.getenv("WEBHOOK_HMAC_SECRET")
-    custom_hmac_header = str(os.getenv("WEBHOOK_HMAC_HEADER") or "seisen").strip()
-
-    def _build_payload(product_name: str) -> dict:
-        return {"item": {"product": {"name": product_name}, "quantity": 1}}
-
-    def _build_headers(payload_bytes: bytes) -> dict:
-        h = {"Content-Type": "application/json"}
-        if webhook_secret:
-            sig = hmac.new(webhook_secret.encode(), msg=payload_bytes, digestmod=hashlib.sha256).hexdigest()
-            for key in ["X-Signature", "x-jnkie-signature", "signature", "jnkie-signature",
-                        "Authorization", "X-Hub-Signature", "X-Hub-Signature-256",
-                        "Discord-Boosting", "X-Discord-Boosting", "Discord-Boosting-Signature", "DiscordBoosting"]:
-                h[key] = sig
-            if custom_hmac_header:
-                h[custom_hmac_header] = sig
-        return h
-
-    def _parse_key(text: str) -> str | None:
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict):
-                keys = data.get("keys")
-                if isinstance(keys, list) and keys:
-                    return str(keys[0] or "").strip() or None
-                if data.get("key"):
-                    return str(data["key"]).strip() or None
-            elif isinstance(data, list) and data:
-                return str(data[0] or "").strip() or None
-        except json.JSONDecodeError:
-            stripped = text.strip()
-            if stripped and not stripped.startswith("<"):
-                return stripped
-        return None
-
-    async def _try_request(session, url: str, label: str, payload: dict):
-        payload_bytes = json.dumps(payload).encode("utf-8")
-        headers = _build_headers(payload_bytes)
-        async with session.post(url, json=payload, headers=headers) as resp:
-            text = await resp.text()
-            if resp.status == 200:
-                k = _parse_key(text)
-                return (k, None) if k else (None, f"{label}: 200 OK without a key.")
-            if resp.status == 204:
-                return None, f"{label}: 204 No Content."
-            short = text.strip()[:220] if text else ""
-            return None, f"{label}: status {resp.status}" + (f" - {short}" if short else "")
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            combos = [
-                (tier_webhook_url, f"Tier-{tier}", _build_payload(GIVEAWAY_KEY_PRODUCTS.get(tier, "Premium Key"))),
-                (tier_webhook_url, f"Tier-{tier} (Premium)", _build_payload("Premium Key")),
-            ]
-            if fallback_webhook_url and fallback_webhook_url != tier_webhook_url:
-                combos += [
-                    (fallback_webhook_url, "Fallback", _build_payload(GIVEAWAY_KEY_PRODUCTS.get(tier, "Premium Key"))),
-                    (fallback_webhook_url, "Fallback (Premium)", _build_payload("Premium Key")),
-                ]
-            errors = []
-            for url, label, payload in combos:
-                k, err = await _try_request(session, url, label, payload)
-                if k:
-                    return k, None
-                errors.append(err or "Unknown error")
-            return None, " | ".join(errors)
-    except Exception as e:
-        return None, f"Webhook request error: {e}"
+    return await create_key(premium=True, days=GIVEAWAY_KEY_DAYS[tier])
 
 
 # ── Claim Button View ─────────────────────────────────────────────────────────

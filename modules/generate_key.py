@@ -16,13 +16,7 @@ import os
 from modules.utils import load_json, save_json
 from modules.key_panel import _request_key_panel_key
 
-PREMIUM_WEBHOOK_URL = os.getenv("GENERATE_KEY_PREMIUM_WEBHOOK_URL", "")
-PREMIUM_HMAC_SECRET = os.getenv("GENERATE_KEY_PREMIUM_HMAC_SECRET", "premium")
-PREMIUM_HMAC_HEADER = os.getenv("GENERATE_KEY_PREMIUM_HMAC_HEADER", "seisen")
 
-REGULAR_WEBHOOK_URL = os.getenv("GENERATE_KEY_REGULAR_WEBHOOK_URL", "")
-REGULAR_HMAC_SECRET = os.getenv("GENERATE_KEY_REGULAR_HMAC_SECRET", "seisen")
-REGULAR_HMAC_HEADER = os.getenv("GENERATE_KEY_REGULAR_HMAC_HEADER", "seisen")
 
 COOLDOWN_DAYS = 7
 CLAIMS_FILE = "generate_key_claims"
@@ -30,10 +24,8 @@ CLAIMS_FILE = "generate_key_claims"
 
 async def _handle_generate_key(
     interaction: discord.Interaction,
-    webhook_url: str,
-    hmac_secret: str,
-    hmac_header: str,
     product_name: str,
+    premium: bool,
     command_key: str,
 ):
     await interaction.response.defer(ephemeral=True)
@@ -78,7 +70,7 @@ async def _handle_generate_key(
             except Exception:
                 pass
 
-    key_value, err = await _request_key_panel_key(webhook_url, hmac_secret, hmac_header, product_name)
+    key_value, err = await _request_key_panel_key(premium=premium, days=COOLDOWN_DAYS)
     if not key_value:
         await interaction.followup.send(f"❌ Failed to generate key: {err}", ephemeral=True)
         return
@@ -106,12 +98,12 @@ async def _handle_generate_key(
 
 @app_commands.command(name="generatekeypremium", description="Generate a 1 Week Premium key")
 async def generatekeypremium(interaction: discord.Interaction):
-    await _handle_generate_key(interaction, PREMIUM_WEBHOOK_URL, PREMIUM_HMAC_SECRET, PREMIUM_HMAC_HEADER, "1 Week Premium", "premium")
+    await _handle_generate_key(interaction, "1 Week Premium", True, "premium")
 
 
 @app_commands.command(name="generatekeyregular", description="Generate a 1 Week Regular key")
 async def generatekeyregular(interaction: discord.Interaction):
-    await _handle_generate_key(interaction, REGULAR_WEBHOOK_URL, REGULAR_HMAC_SECRET, REGULAR_HMAC_HEADER, "1 Week Regular", "regular")
+    await _handle_generate_key(interaction, "1 Week Regular", False, "regular")
 
 
 def register(bot: commands.Bot):

@@ -108,41 +108,52 @@ class CloseTicketView(discord.ui.View):
 
 # ── Webhook key helper ────────────────────────────────────────────────────────
 
-async def _request_boost_key(webhook_url: str, webhook_secret: str | None) -> str | None:
-    payload = {"item": {"product": {"name": "Premium Key"}, "quantity": 1}}
-    payload_bytes = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if webhook_secret:
-        sig = hmac.new(webhook_secret.encode(), msg=payload_bytes, digestmod=hashlib.sha256).hexdigest()
-        for k in ["X-Signature", "x-jnkie-signature", "signature", "jnkie-signature",
-                  "Authorization", "X-Hub-Signature", "X-Hub-Signature-256",
-                  "Discord-Boosting", "X-Discord-Boosting", "Discord-Boosting-Signature", "DiscordBoosting"]:
-            headers[k] = sig
+_last_key_error = ""
+
+
+def _set_key_error(msg: str):
+    global _last_key_error
+    _last_key_error = msg
+    print(f"[Boost] Key creation failed: {msg}")
+
+
+async def _request_boost_key(days: int) -> str | None:
+    """Create one premium key through the Junkie REST API (POST /api/v2/keys)."""
+    token = os.getenv("JUNKIE_API_KEY", "").strip()
+    provider_id = os.getenv("JUNKIE_PROVIDER_ID", "").strip()
+    service_id = os.getenv("JUNKIE_SERVICE_ID", "").strip()
+    if not token or not provider_id.isdecimal():
+        _set_key_error("JUNKIE_API_KEY and numeric JUNKIE_PROVIDER_ID must be set in .env")
+        return None
+    payload = {"provider_id": int(provider_id), "is_premium": True,
+               "validity_minutes": days * 1440, "expiry_on_first_use": False}
+    if service_id.isdecimal():
+        payload["service_id"] = int(service_id)
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(webhook_url, json=payload, headers=headers) as resp:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.post("https://api.jnkie.com/api/v2/keys", json=payload,
+                                    headers={"Authorization": f"Bearer {token}"},
+                                    allow_redirects=False) as resp:
                 text = await resp.text()
-                if resp.status == 200:
+                if resp.status in (200, 201):
                     try:
-                        data = json.loads(text)
-                        if "keys" in data and data["keys"]:
-                            return data["keys"][0]
-                        if "key" in data:
-                            return data["key"]
-                    except json.JSONDecodeError:
-                        if not text.strip().startswith("<") and text.strip():
-                            return text.strip()
+                        record = json.loads(text).get("key")
+                    except (json.JSONDecodeError, AttributeError):
+                        record = None
+                    if isinstance(record, dict) and record.get("key_value"):
+                        return record["key_value"]
+                    _set_key_error("API returned success but no key_value")
                 else:
-                    print(f"[Boost] Webhook failed with status {resp.status}: {text}")
+                    _set_key_error(f"HTTP {resp.status}: {text[:200]}")
     except Exception as e:
-        print(f"[Boost] Exception generating key via webhook: {e}")
+        _set_key_error(f"request error: {type(e).__name__}")
     return None
 
 
-async def _request_boost_key_with_retry(webhook_url: str, webhook_secret: str | None, attempts: int = 3) -> str | None:
-    """A single transient webhook failure used to mean the booster got no key at all."""
+async def _request_boost_key_with_retry(days: int, attempts: int = 3) -> str | None:
+    """A single transient API failure used to mean the booster got no key at all."""
     for attempt in range(attempts):
-        key = await _request_boost_key(webhook_url, webhook_secret)
+        key = await _request_boost_key(days)
         if key:
             return key
         if attempt < attempts - 1:
@@ -609,16 +620,13 @@ async def _deliver_boost_reward(guild: discord.Guild, member: discord.Member, is
         return None
 
     days = _days_per_boost(gcfg)
-    webhook_url = os.getenv("WEBHOOK_URL")
-    webhook_secret = os.getenv("WEBHOOK_HMAC_SECRET")
-
-    generated_key = None
-    # Key delivery is now available to all configured servers.
-    if webhook_url:
-        generated_key = await _request_boost_key_with_retry(webhook_url, webhook_secret)
+    generated_key = await _request_boost_key_with_retry(days)
 
     if not generated_key:
-        print(f"[Boost] No key generated for member {member.id}; webhook missing or failed.")
+        print(f"[Boost] No key generated for member {member.id}; Junkie API failed.")
+        if not is_test:
+            await _notify_penalty(guild, member,
+                f"⚠️ Could not create a boost key for {member.mention}. Reason: `{_last_key_error or 'unknown'}`. Fix it, then run `/boost grant`.")
         return None
     if is_test:
         return await _send_boost_reward(guild, member, generated_key, is_test=True)
@@ -979,7 +987,7 @@ async def boost_grant(interaction: discord.Interaction, member: discord.Member):
     if key:
         await interaction.followup.send(f"✅ Key delivered to {member.mention}.", ephemeral=True)
     else:
-        await interaction.followup.send("❌ Could not generate a key. Check `WEBHOOK_URL` / the key service and the bot console.", ephemeral=True)
+        await interaction.followup.send(f"❌ Could not generate a key. Reason: `{_last_key_error or 'unknown'}`", ephemeral=True)
 
 
 @boost_group.command(name="credit", description="Replay a verified Discord boost notification without duplicate credit")
@@ -1002,12 +1010,14 @@ async def boost_credit(interaction: discord.Interaction, channel: discord.TextCh
 @app_commands.checks.has_permissions(administrator=True)
 async def boost_test(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    webhook_url = os.getenv("WEBHOOK_URL")
-    if not webhook_url:
-        await interaction.followup.send("❌ No WEBHOOK_URL configured in environment.", ephemeral=True)
+    if not os.getenv("JUNKIE_API_KEY") or not os.getenv("JUNKIE_PROVIDER_ID"):
+        await interaction.followup.send("❌ JUNKIE_API_KEY / JUNKIE_PROVIDER_ID not configured in environment.", ephemeral=True)
         return
-    await deliver_boost_reward(interaction.guild, interaction.user, is_test=True)
-    await interaction.followup.send(f"✅ Webhook test completed! Check your server channels.", ephemeral=True)
+    key = await deliver_boost_reward(interaction.guild, interaction.user, is_test=True)
+    if key:
+        await interaction.followup.send("✅ Test completed! Check your server channels.", ephemeral=True)
+    else:
+        await interaction.followup.send(f"❌ Key creation failed. Reason: `{_last_key_error or 'unknown'}`", ephemeral=True)
 
 
 # ── Registration ──────────────────────────────────────────────────────────────

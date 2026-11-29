@@ -19,65 +19,14 @@ from discord import app_commands
 from discord.ext import commands
 
 from modules.utils import load_json, save_json, _as_int
+from modules.junkie_keys import create_key
 
 
 # ── Webhook Request Helper ───────────────────────────────────────────────────
 
-async def _request_key_panel_key(
-    webhook_url: str,
-    secret: str | None,
-    header_name: str | None,
-    product_name: str,
-) -> tuple[str | None, str | None]:
-    if not webhook_url:
-        return None, "No webhook URL configured."
-
-    payload = {"item": {"product": {"name": product_name}, "quantity": 1}}
-    body = json.dumps(payload).encode("utf-8")
-
-    headers = {"Content-Type": "application/json"}
-    if secret:
-        digest = hmac.new(secret.encode(), msg=body, digestmod=hashlib.sha256).hexdigest()
-        h_name = str(header_name or "seisen").strip() or "seisen"
-        headers[h_name] = digest
-        headers["X-Signature"] = digest
-        # Add signatures for compatibility with various webhook configurations
-        for key in ["X-Signature", "x-jnkie-signature", "signature", "jnkie-signature",
-                    "Authorization", "X-Hub-Signature", "X-Hub-Signature-256",
-                    "Discord-Boosting", "X-Discord-Boosting", "Discord-Boosting-Signature", "DiscordBoosting"]:
-            headers[key] = digest
-
-    def _parse_key(text: str) -> str | None:
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict):
-                keys = data.get("keys")
-                if isinstance(keys, list) and keys:
-                    return str(keys[0] or "").strip() or None
-                if data.get("key"):
-                    return str(data["key"]).strip() or None
-            elif isinstance(data, list) and data:
-                return str(data[0] or "").strip() or None
-        except json.JSONDecodeError:
-            stripped = text.strip()
-            if stripped and not stripped.startswith("<"):
-                return stripped
-        return None
-
-    try:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(webhook_url, json=payload, headers=headers) as resp:
-                text = await resp.text()
-                if resp.status == 200:
-                    k = _parse_key(text)
-                    return (k, None) if k else (None, "200 OK without a key in response.")
-                if resp.status == 204:
-                    return None, "204 No Content."
-                short = text.strip()[:220] if text else ""
-                return None, f"status {resp.status}" + (f" - {short}" if short else "")
-    except Exception as e:
-        return None, f"Webhook request failed: {e}"
+async def _request_key_panel_key(premium: bool = True, days: int | None = 30) -> tuple[str | None, str | None]:
+    """Create a key through the Junkie REST API."""
+    return await create_key(premium=premium, days=days)
 
 
 # ── Views ────────────────────────────────────────────────────────────────────
@@ -128,14 +77,7 @@ class KeyPanelButtonView(discord.ui.View):
                 await interaction.followup.send(f"❌ You must have at least one of the required roles ({role_mentions_str}) to generate keys from this panel.", ephemeral=True)
                 return
 
-        webhook_url = panel_cfg.get("webhook_url") or os.getenv("KEY_PANEL_WEBHOOK_URL") or os.getenv("WEBHOOK_URL")
-        secret = panel_cfg.get("webhook_secret") or os.getenv("KEY_PANEL_WEBHOOK_HMAC_SECRET") or os.getenv("WEBHOOK_HMAC_SECRET")
-        header = panel_cfg.get("webhook_hmac_header") or os.getenv("KEY_PANEL_WEBHOOK_HMAC_HEADER") or os.getenv("WEBHOOK_HMAC_HEADER") or "seisen"
         product_name = panel_cfg.get("product_name") or os.getenv("KEY_PANEL_PRODUCT_NAME") or "Premium Key"
-
-        if not webhook_url:
-            await interaction.followup.send("❌ Error: Key generation webhook is not configured for this panel or bot.", ephemeral=True)
-            return
 
         # Claims check (cached for 30 days)
         claims = load_json("key_panel_claims", {})
@@ -176,7 +118,7 @@ class KeyPanelButtonView(discord.ui.View):
                 f"🛑 **Warning:** Do not share your key with anyone. Sharing your key may result in a warning or further action being taken against your account."
             )
         else:
-            key_value, err = await _request_key_panel_key(webhook_url, secret, header, product_name)
+            key_value, err = await _request_key_panel_key(premium="regular" not in product_name.lower(), days=30)
             if not key_value:
                 await interaction.followup.send(f"❌ Failed to generate key: {err}", ephemeral=True)
                 return
@@ -242,10 +184,6 @@ async def keypanel_setup(
 ):
     await interaction.response.defer(ephemeral=True)
 
-    resolved_url = os.getenv("KEY_PANEL_WEBHOOK_URL") or os.getenv("WEBHOOK_URL")
-    if not resolved_url:
-        await interaction.followup.send("❌ Error: No default webhook configured. Please set KEY_PANEL_WEBHOOK_URL or WEBHOOK_URL in your .env file.", ephemeral=True)
-        return
 
     embed = discord.Embed(
         title=title,

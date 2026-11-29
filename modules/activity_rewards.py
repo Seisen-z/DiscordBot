@@ -20,6 +20,7 @@ from discord.ext import tasks
 from discord import app_commands
 
 from modules.utils import load_json, save_json
+from modules.junkie_keys import create_key
 
 _bot: discord.ext.commands.Bot | None = None
 
@@ -253,38 +254,15 @@ def _parse_key_from_response(text: str) -> Optional[str]:
     return None
 
 
+_ACTIVITY_KEY_DAYS = {"weekly": 7, "5days": 5}
+
+
 async def _request_key(product_name: str, tier: str, cfg: dict) -> tuple[Optional[str], Optional[str]]:
-    url = _webhook_url_for_tier(tier, str(cfg.get("key_pool", "activity_pool")))
-    if not url:
-        return None, "Webhook URL is not configured for this tier."
-    
-    # Security: only the official server can use these webhooks
-    # We check the guild later in the loop, but this is a fail-safe.
-
-    payload = {"item": {"product": {"name": product_name}, "quantity": 1}}
-    body = json.dumps(payload).encode("utf-8")
-
-    headers = {"Content-Type": "application/json"}
-    secret = str(os.getenv("ACTIVITY_REWARDS_WEBHOOK_HMAC_SECRET", "")).strip()
-    if secret:
-        digest = hmac.new(secret.encode(), msg=body, digestmod=hashlib.sha256).hexdigest()
-        header_name = str(os.getenv("ACTIVITY_REWARDS_WEBHOOK_HMAC_HEADER", "coms")).strip() or "coms"
-        headers[header_name] = digest
-        headers["X-Signature"] = digest
-
-    try:
-        timeout = aiohttp.ClientTimeout(total=max(3, int(os.getenv("ACTIVITY_REWARDS_WEBHOOK_TIMEOUT_SECONDS", "12"))))
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    return None, f"Webhook status {resp.status}"
-                key = _parse_key_from_response(text)
-                if not key:
-                    return None, "Webhook returned success but no key."
-                return key, None
-    except Exception as e:
-        return None, f"Webhook request failed: {e}"
+    """Create an activity reward key through the Junkie REST API."""
+    days = _ACTIVITY_KEY_DAYS.get(tier)
+    if days is None:
+        return None, f"Unknown key tier '{tier}'."
+    return await create_key(premium=True, days=days)
 
 
 def _eligible_users(guild_id: int, cfg: dict, now_utc: datetime) -> tuple[list[tuple[int, int]], int]:
