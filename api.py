@@ -555,7 +555,81 @@ async def require_authenticated_discord_user(request: Request) -> str:
 
 
 # --- In-memory Discord API caches (declared before auth helpers that use them) ---
-_GUILD_RESOURCE_CACHE_TTL = _float_env("DISCORD_GUILD_RESOURCE_CACHE_TTL", 300.0)
+_GUILD_RESOURCE_CACHE_TTL = _float_env("DISCORD_GUILD_RESOURCE_CACHE_TTL", 1800.0)
+_GUILD_RESOURCE_DISK_KEY = "dashboard_discord_resource_cache"
+
+
+def _gateway_guild(guild_id: str):
+    """The live guild object from the bot's own gateway cache (no REST call), or None."""
+    try:
+        from modules.ipc import _bot
+        if _bot is None or not getattr(_bot, "is_ready", lambda: False)():
+            return None
+        return _bot.get_guild(int(str(guild_id).strip()))
+    except Exception:
+        return None
+
+
+def _gateway_channels(guild_id: str):
+    g = _gateway_guild(guild_id)
+    if g is None:
+        return None
+    out = []
+    for c in g.channels:
+        out.append({
+            "id": str(c.id),
+            "name": c.name,
+            "type": int(getattr(c.type, "value", c.type)),
+            "parent_id": str(c.category_id) if getattr(c, "category_id", None) else None,
+            "position": int(getattr(c, "position", 0) or 0),
+        })
+    out.sort(key=lambda c: c["position"])
+    return out
+
+
+def _gateway_roles(guild_id: str):
+    g = _gateway_guild(guild_id)
+    if g is None:
+        return None
+    out = [
+        {
+            "id": str(r.id),
+            "name": r.name,
+            "color": int(r.color.value),
+            "position": int(r.position),
+            "managed": bool(r.managed),
+        }
+        for r in g.roles
+        if not r.is_default()
+    ]
+    out.sort(key=lambda r: -r["position"])
+    return out
+
+
+def _disk_cache_get(kind: str, gid: str):
+    try:
+        data = load_json(_GUILD_RESOURCE_DISK_KEY, {})
+        entry = (data.get(kind) or {}).get(gid)
+        if entry and isinstance(entry.get("items"), list):
+            return entry["items"], float(entry.get("ts", 0))
+    except Exception:
+        pass
+    return None
+
+
+def _disk_cache_put(kind: str, gid: str, items: list) -> None:
+    try:
+        data = load_json(_GUILD_RESOURCE_DISK_KEY, {})
+        data.setdefault(kind, {})[gid] = {"items": items, "ts": time.time()}
+        save_json(_GUILD_RESOURCE_DISK_KEY, data)
+    except Exception:
+        pass
+
+
+def invalidate_guild_resource_cache(guild_id) -> None:
+    gid = str(guild_id).strip()
+    discord_channel_cache.pop(gid, None)
+    discord_role_cache.pop(gid, None)
 discord_channel_cache: Dict[str, Any] = {}
 discord_role_cache: Dict[str, Any] = {}
 discord_bot_guilds_cache = None  # (guild_ids_set, timestamp) — set at runtime
@@ -612,10 +686,18 @@ async def _discord_bot_get_json_with_retry(
 async def _ensure_discord_guild_channels(guild_id: str) -> list:
     """Single-flight + cache for GET /guilds/{id}/channels (bot token)."""
     gid = str(guild_id).strip()
+    live = _gateway_channels(gid)
+    if live is not None:
+        discord_channel_cache[gid] = (live, time.time())
+        return live
     now = time.time()
     cached = discord_channel_cache.get(gid)
     if cached and now - cached[1] < _GUILD_RESOURCE_CACHE_TTL:
         return cached[0]
+    disk = _disk_cache_get("channels", gid)
+    if disk and now - disk[1] < _GUILD_RESOURCE_CACHE_TTL:
+        discord_channel_cache[gid] = (disk[0], disk[1])
+        return disk[0]
 
     if not DISCORD_BOT_TOKEN:
         raise HTTPException(status_code=500, detail="Bot token not configured")
@@ -656,16 +738,25 @@ async def _ensure_discord_guild_channels(guild_id: str) -> list:
 
             channels = sorted(body, key=lambda c: (c.get("position", 0)))
             discord_channel_cache[gid] = (channels, time.time())
+            _disk_cache_put("channels", gid, channels)
             return channels
 
 
 async def _ensure_discord_guild_roles(guild_id: str) -> list:
     """Single-flight + cache for GET /guilds/{id}/roles (bot token)."""
     gid = str(guild_id).strip()
+    live = _gateway_roles(gid)
+    if live is not None:
+        discord_role_cache[gid] = (live, time.time())
+        return live
     now = time.time()
     cached = discord_role_cache.get(gid)
     if cached and now - cached[1] < _GUILD_RESOURCE_CACHE_TTL:
         return cached[0]
+    disk = _disk_cache_get("roles", gid)
+    if disk and now - disk[1] < _GUILD_RESOURCE_CACHE_TTL:
+        discord_role_cache[gid] = (disk[0], disk[1])
+        return disk[0]
 
     if not DISCORD_BOT_TOKEN:
         raise HTTPException(status_code=500, detail="Bot token not configured")
@@ -709,11 +800,20 @@ async def _ensure_discord_guild_roles(guild_id: str) -> list:
                 key=lambda r: -r.get("position", 0),
             )
             discord_role_cache[gid] = (roles, time.time())
+            _disk_cache_put("roles", gid, roles)
             return roles
 
 
 async def _discord_bot_guild_ids_cached() -> set[str]:
     global discord_bot_guilds_cache
+    try:
+        from modules.ipc import _bot
+        if _bot is not None and _bot.is_ready():
+            ids = {str(g.id) for g in _bot.guilds}
+            discord_bot_guilds_cache = (ids, time.time())
+            return set(ids)
+    except Exception:
+        pass
     now = time.time()
     if discord_bot_guilds_cache and now - discord_bot_guilds_cache[1] < _GUILD_RESOURCE_CACHE_TTL:
         return set(discord_bot_guilds_cache[0])
@@ -909,6 +1009,8 @@ class AnnouncementDraft(BaseModel):
     website_tag: Optional[str] = "Announcement"
     thumbnail_game_id: Optional[str] = None
     thumbnail_game_name: Optional[str] = None
+    color: Optional[str] = None
+    sort_order: Optional[int] = None
 
     @field_validator("channel_id", "ping_role_id", mode="before")
     @classmethod
@@ -2267,6 +2369,8 @@ async def update_announcements(guild_id: str, drafts: Dict[str, Any]):
             "website_tag": candidate.get("website_tag") or "Announcement",
             "thumbnail_game_id": candidate.get("thumbnail_game_id"),
             "thumbnail_game_name": candidate.get("thumbnail_game_name"),
+            "color": (str(candidate.get("color")) if candidate.get("color") not in (None, "") else None),
+            "sort_order": (int(candidate["sort_order"]) if isinstance(candidate.get("sort_order"), (int, float)) and not isinstance(candidate.get("sort_order"), bool) else None),
         })
 
         normalized_drafts[draft_name] = validated.model_dump()
@@ -4051,13 +4155,11 @@ _ACTIVITY_REWARDS_STATS_PATH = "activity_rewards_stats"
 _ACTIVITY_REWARDS_STATE_PATH = "activity_rewards_states"
 _ACTIVITY_REWARDS_DEFAULT = {
     "enabled": _coerce_bool(os.getenv("ACTIVITY_REWARDS_ENABLED"), True),
-    "min_messages_low": _coerce_int(os.getenv("ACTIVITY_REWARDS_MIN_MESSAGES_LOW"), 200, minimum=1),
-    "min_messages_high": _coerce_int(os.getenv("ACTIVITY_REWARDS_MIN_MESSAGES_HIGH"), 300, minimum=1),
-    "draw_interval_minutes": _coerce_int(os.getenv("ACTIVITY_REWARDS_DRAW_INTERVAL_MINUTES"), 360, minimum=5),
-    "cooldown_days": _coerce_int(os.getenv("ACTIVITY_REWARDS_COOLDOWN_DAYS"), 7, minimum=0),
-    "max_rewards_per_draw": 1,
-    "daily_winner_cap": _coerce_int(os.getenv("ACTIVITY_REWARDS_DAILY_WINNER_CAP"), 3, minimum=1),
-    "weekly_winner_cap": _coerce_int(os.getenv("ACTIVITY_REWARDS_WEEKLY_WINNER_CAP"), 12, minimum=1),
+    # Every `small_every` messages -> `small_days` days of premium; every `big_every` -> `big_days`.
+    "small_every": 400,
+    "small_days": 3,
+    "big_every": 600,
+    "big_days": 7,
     "key_pool": str(os.getenv("ACTIVITY_REWARDS_KEY_POOL", "activity_pool")).strip().lower() or "activity_pool",
     "logging_channel_id": None,
 }
@@ -4067,22 +4169,16 @@ def _coerce_activity_rewards_payload(raw: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(_ACTIVITY_REWARDS_DEFAULT)
     out.update({k: v for k, v in raw.items() if k in _ACTIVITY_REWARDS_DEFAULT})
     out["enabled"] = _coerce_bool(out.get("enabled"), _ACTIVITY_REWARDS_DEFAULT["enabled"])
-    out["min_messages_low"] = _coerce_int(out.get("min_messages_low"), 200, minimum=1)
-    out["min_messages_high"] = _coerce_int(out.get("min_messages_high"), 300, minimum=out["min_messages_low"])
-    out["draw_interval_minutes"] = _coerce_int(out.get("draw_interval_minutes"), 360, minimum=5)
-    out["cooldown_days"] = _coerce_int(out.get("cooldown_days"), 7, minimum=0)
-    out["max_rewards_per_draw"] = min(5, _coerce_int(out.get("max_rewards_per_draw"), 1, minimum=1))
-    out["daily_winner_cap"] = min(200, _coerce_int(out.get("daily_winner_cap"), 3, minimum=1))
-    out["weekly_winner_cap"] = min(1000, _coerce_int(out.get("weekly_winner_cap"), 12, minimum=1))
+    out["small_every"] = min(100000, _coerce_int(out.get("small_every"), 400, minimum=1))
+    out["small_days"] = min(3650, _coerce_int(out.get("small_days"), 3, minimum=1))
+    out["big_every"] = min(1000000, _coerce_int(out.get("big_every"), 600, minimum=0))  # 0 = off
+    out["big_days"] = min(3650, _coerce_int(out.get("big_days"), 7, minimum=1))
     key_pool = str(out.get("key_pool") or "activity_pool").strip().lower()
     out["key_pool"] = key_pool if key_pool in {"activity_pool", "giveaway"} else "activity_pool"
-    
+
     log_ch = out.get("logging_channel_id")
     out["logging_channel_id"] = str(log_ch) if log_ch else None
-    
-    for old_key in ["event_webhook_enabled", "event_webhook_url", "event_webhook_retry_count"]:
-        out.pop(old_key, None)
-        
+
     return stringify_ids(out)
 
 
@@ -4094,8 +4190,10 @@ async def get_activity_rewards(guild_id: str):
     merged = dict(_ACTIVITY_REWARDS_DEFAULT)
     if isinstance(stored, dict):
         merged.update(stored)
-    if merged["min_messages_high"] < merged["min_messages_low"]:
-        merged["min_messages_high"] = merged["min_messages_low"]
+    for legacy in ("min_messages_low", "min_messages_high", "draw_interval_minutes", "cooldown_days",
+                   "max_rewards_per_draw", "daily_winner_cap", "weekly_winner_cap", "rng_mode_enabled",
+                   "rng_chance_per_message", "min_messages_rng_threshold"):
+        merged.pop(legacy, None)
     return stringify_ids(merged)
 
 
@@ -4133,26 +4231,9 @@ async def get_activity_rewards_status(guild_id: str):
         guild_state = {}
 
     user_rows = [v for v in guild_stats.values() if isinstance(v, dict)]
-    eligible_users = 0
-    for row in user_rows:
-        messages = _coerce_int(row.get("message_count"), 0, minimum=0)
-        if messages >= _coerce_int(cfg.get("min_messages_low"), 200, minimum=1):
-            eligible_users += 1
-
-    last_draw_at = guild_state.get("last_draw_at")
-    next_draw_at = None
-    parsed_last = None
-    try:
-        if last_draw_at:
-            parsed_last = datetime.fromisoformat(str(last_draw_at).replace("Z", "+00:00"))
-    except ValueError:
-        parsed_last = None
-    if parsed_last is not None:
-        if parsed_last.tzinfo is None:
-            parsed_last = parsed_last.replace(tzinfo=timezone.utc)
-        next_draw_at = (parsed_last.astimezone(timezone.utc) + timedelta(
-            minutes=_coerce_int(cfg.get("draw_interval_minutes"), 360, minimum=5)
-        )).isoformat()
+    small_every = _coerce_int(cfg.get("small_every"), 400, minimum=1)
+    # "eligible" here means members who have already earned at least one milestone key.
+    eligible_users = sum(1 for row in user_rows if _coerce_int(row.get("message_count"), 0, minimum=0) >= small_every)
 
     history = guild_state.get("reward_history", [])
     if not isinstance(history, list):
@@ -4172,8 +4253,8 @@ async def get_activity_rewards_status(guild_id: str):
     return stringify_ids({
         "tracked_users": len(user_rows),
         "eligible_users": eligible_users,
-        "last_draw_at": last_draw_at,
-        "next_draw_at": next_draw_at,
+        "last_draw_at": None,
+        "next_draw_at": None,
         "recent": history[-15:],
         "claim_status_counts": claim_status_counts,
     })

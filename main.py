@@ -330,7 +330,7 @@ async def on_ready():
     from modules.social_monitor import social_update_check
     from modules.roblox_monitor import roblox_update_check_loop
     from modules.roblox_store_monitor import store_update_check_loop
-    from modules.activity_rewards import activity_rewards_draw_loop, activity_rewards_claim_check
+    from modules.activity_rewards import activity_rewards_claim_check
     from modules.auto_post import auto_post_check_loop
     from modules.script_status import script_status_check_loop
 
@@ -348,8 +348,6 @@ async def on_ready():
         roblox_update_check_loop.start()
     if store_update_check_loop and not store_update_check_loop.is_running():
         store_update_check_loop.start()
-    if not activity_rewards_draw_loop.is_running():
-        activity_rewards_draw_loop.start()
     if not activity_rewards_claim_check.is_running():
         activity_rewards_claim_check.start()
     if not auto_post_check_loop.is_running():

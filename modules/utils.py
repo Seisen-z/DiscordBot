@@ -574,3 +574,22 @@ def record_audit_log(
     save_json("audit_logs", data)
     return log_entry
 
+
+def parse_embed_color(value, default_hex: str = "#5865F2"):
+    """Turn a dashboard colour ('#RRGGBB', 'RRGGBB' or a decimal int) into a discord.Color."""
+    import discord
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        if isinstance(value, int):
+            return discord.Color(value & 0xFFFFFF)
+        text = str(value or "").strip()
+        if text:
+            if text.startswith("#"):
+                return discord.Color(int(text[1:], 16))
+            if text.isdigit():
+                return discord.Color(int(text) & 0xFFFFFF)
+            return discord.Color(int(text, 16))
+    except Exception:
+        pass
+    return discord.Color(int(default_hex.lstrip("#"), 16))

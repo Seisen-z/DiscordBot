@@ -30,19 +30,14 @@ ACTIVITY_REWARDS_STATE_FILE = "activity_rewards_states"
 
 DEFAULT_CONFIG = {
     "enabled": True,
-    "min_messages_low": int(os.getenv("ACTIVITY_REWARDS_MIN_MESSAGES_LOW", "200")),
-    "min_messages_high": int(os.getenv("ACTIVITY_REWARDS_MIN_MESSAGES_HIGH", "300")),
-    "draw_interval_minutes": int(os.getenv("ACTIVITY_REWARDS_DRAW_INTERVAL_MINUTES", "360")),
-    "cooldown_days": int(os.getenv("ACTIVITY_REWARDS_COOLDOWN_DAYS", "7")),
-    "max_rewards_per_draw": 1,
-    "daily_winner_cap": max(1, int(os.getenv("ACTIVITY_REWARDS_DAILY_WINNER_CAP", "3"))),
-    "weekly_winner_cap": max(1, int(os.getenv("ACTIVITY_REWARDS_WEEKLY_WINNER_CAP", "12"))),
-    "key_pool": str(os.getenv("ACTIVITY_REWARDS_KEY_POOL", "activity_pool")).strip().lower() or "activity_pool",
+    # Milestone rewards: every `small_every` messages -> `small_days` day premium key,
+    # every `big_every` messages -> `big_days` day premium key (replaces the small one).
+    "small_every": 400,
+    "small_days": 3,
+    "big_every": 600,
+    "big_days": 7,
+    "key_pool": "activity_pool",
     "logging_channel_id": None,
-    # Per-message RNG mode: reward fires when you actually send a message, not via periodic draw.
-    "rng_mode_enabled": True,
-    "rng_chance_per_message": float(os.getenv("ACTIVITY_REWARDS_RNG_CHANCE", "0.002")),  # 0.2% per message
-    "min_messages_rng_threshold": int(os.getenv("ACTIVITY_REWARDS_RNG_MIN_MESSAGES", "50")),
 }
 
 def _parse_id(val: any) -> int | None:
@@ -89,24 +84,28 @@ def _guild_cfg(guild_id: int) -> dict:
         cfg = {}
     merged = {**DEFAULT_CONFIG, **cfg}
     merged["enabled"] = bool(merged.get("enabled", True))
-    merged["min_messages_low"] = max(1, int(merged.get("min_messages_low", 200)))
-    merged["min_messages_high"] = max(merged["min_messages_low"], int(merged.get("min_messages_high", 300)))
-    merged["draw_interval_minutes"] = max(5, int(merged.get("draw_interval_minutes", 360)))
-    merged["cooldown_days"] = max(0, int(merged.get("cooldown_days", 7)))
-    merged["max_rewards_per_draw"] = max(1, min(5, int(merged.get("max_rewards_per_draw", 1))))
-    merged["daily_winner_cap"] = max(1, min(200, int(merged.get("daily_winner_cap", 3))))
-    merged["weekly_winner_cap"] = max(1, min(1000, int(merged.get("weekly_winner_cap", 12))))
+
+    def _int(name: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(merged.get(name, default))))
+        except (TypeError, ValueError):
+            return default
+
+    merged["small_every"] = _int("small_every", 400, 1, 100000)
+    merged["small_days"] = _int("small_days", 3, 1, 3650)
+    merged["big_every"] = _int("big_every", 600, 0, 1000000)  # 0 disables the big tier
+    merged["big_days"] = _int("big_days", 7, 1, 3650)
     key_pool = str(merged.get("key_pool", "activity_pool")).strip().lower()
     merged["key_pool"] = key_pool if key_pool in {"activity_pool", "giveaway"} else "activity_pool"
-    merged["rng_mode_enabled"] = bool(merged.get("rng_mode_enabled", True))
-    merged["rng_chance_per_message"] = max(0.0, min(1.0, float(merged.get("rng_chance_per_message", 0.002))))
-    merged["min_messages_rng_threshold"] = max(1, int(merged.get("min_messages_rng_threshold", 50)))
 
     log_ch = merged.get("logging_channel_id")
     merged["logging_channel_id"] = str(log_ch) if log_ch else None
     
     # Remove old webhook keys if they exist in DB
-    for old_key in ["event_webhook_url", "event_webhook_enabled", "event_webhook_retry_count"]:
+    for old_key in ["event_webhook_url", "event_webhook_enabled", "event_webhook_retry_count",
+                    "min_messages_low", "min_messages_high", "draw_interval_minutes", "cooldown_days",
+                    "max_rewards_per_draw", "daily_winner_cap", "weekly_winner_cap", "rng_mode_enabled",
+                    "rng_chance_per_message", "min_messages_rng_threshold"]:
         merged.pop(old_key, None)
         
     return merged
@@ -215,12 +214,9 @@ def _append_reward_audit(guild_id: int, event: dict) -> None:
             asyncio.create_task(_send_log())
 
 
-def _tier_and_product() -> tuple[str, str]:
-    # Weekly gets slightly higher chance than 5-day.
-    pick = random.random()
-    if pick < 0.6:
-        return "weekly", "Weekly Key"
-    return "5days", "5 Days Key"
+def _tier_and_product(days: int = 3) -> tuple[str, str]:
+    """Tier id + display name for a premium key lasting `days` days."""
+    return f"{days}days", f"{days} Day Premium Key"
 
 
 def _webhook_url_for_tier(tier: str, key_pool: str) -> str:
@@ -254,86 +250,42 @@ def _parse_key_from_response(text: str) -> Optional[str]:
     return None
 
 
-_ACTIVITY_KEY_DAYS = {"weekly": 7, "5days": 5}
+def _days_from_tier(tier: str) -> Optional[int]:
+    text = str(tier or "").strip().lower()
+    if text == "weekly":
+        return 7
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return int(digits) if digits else None
 
 
 async def _request_key(product_name: str, tier: str, cfg: dict) -> tuple[Optional[str], Optional[str]]:
-    """Create an activity reward key through the Junkie REST API."""
-    days = _ACTIVITY_KEY_DAYS.get(tier)
+    """Create a premium key through the Junkie REST API."""
+    days = _days_from_tier(tier)
     if days is None:
         return None, f"Unknown key tier '{tier}'."
     return await create_key(premium=True, days=days)
 
 
-def _eligible_users(guild_id: int, cfg: dict, now_utc: datetime) -> tuple[list[tuple[int, int]], int]:
-    stats = _load_stats().get(str(guild_id), {})
-    if not isinstance(stats, dict):
-        return [], 0
-
-    min_required = random.randint(int(cfg["min_messages_low"]), int(cfg["min_messages_high"]))
-    cooldown_days = int(cfg["cooldown_days"])
-    eligible: list[tuple[int, int]] = []
-
-    for user_id, row in stats.items():
-        if not isinstance(row, dict):
-            continue
-        try:
-            uid = int(user_id)
-        except ValueError:
-            continue
-
-        message_count = max(0, int(row.get("message_count", 0)))
-        if message_count < min_required:
-            continue
-
-        last_message_at = _parse_iso(row.get("last_message_at"))
-        if not last_message_at or now_utc - last_message_at > timedelta(days=10):
-            continue
-
-        last_reward_at = _parse_iso(row.get("last_reward_at"))
-        if cooldown_days > 0 and last_reward_at and (now_utc - last_reward_at) < timedelta(days=cooldown_days):
-            continue
-
-        unique_days = max(0, int(row.get("unique_days", 0)))
-        # Weighted scoring model: recent days carry more impact than older activity.
-        daily_counts_raw = row.get("daily_counts", {})
-        if not isinstance(daily_counts_raw, dict):
-            daily_counts_raw = {}
-        weighted_messages = 0
-        for day_str, count in daily_counts_raw.items():
-            try:
-                day = datetime.fromisoformat(str(day_str)).date()
-                c = max(0, int(count or 0))
-            except Exception:
-                continue
-            age_days = (now_utc.date() - day).days
-            if age_days < 0 or age_days > 45:
-                continue
-            if age_days <= 2:
-                factor = 3
-            elif age_days <= 6:
-                factor = 2
-            else:
-                factor = 1
-            weighted_messages += c * factor
-        base_messages = weighted_messages if weighted_messages > 0 else message_count
-        weight = max(1, base_messages + unique_days * 10)
-        eligible.append((uid, weight))
-
-    return eligible, min_required
+def _milestone_days(count: int, cfg: dict) -> Optional[int]:
+    """Days of premium earned by reaching exactly `count` messages, or None."""
+    big = int(cfg.get("big_every", 0) or 0)
+    small = int(cfg.get("small_every", 0) or 0)
+    if big > 0 and count % big == 0:
+        return int(cfg["big_days"])
+    if small > 0 and count % small == 0:
+        return int(cfg["small_days"])
+    return None
 
 
-def _pick_weighted_winner(pool: list[tuple[int, int]]) -> Optional[int]:
-    if not pool:
-        return None
-    total = sum(weight for _, weight in pool)
-    pick = random.uniform(0, total)
-    cursor = 0.0
-    for uid, weight in pool:
-        cursor += weight
-        if pick <= cursor:
-            return uid
-    return pool[-1][0]
+def _next_milestone(count: int, cfg: dict) -> tuple[int, int]:
+    """(message count, days) of the next reward after `count` messages."""
+    n = count + 1
+    for _ in range(100000):
+        days = _milestone_days(n, cfg)
+        if days:
+            return n, days
+        n += 1
+    return n, int(cfg["small_days"])
 
 
 def _safe_slug(text: str) -> str:
@@ -470,6 +422,7 @@ async def _create_activity_reward_key_ticket(
     *,
     key_value: str,
     tier: str,
+    milestone: Optional[int] = None,
 ) -> tuple[Optional[discord.TextChannel], Optional[str]]:
     from modules.boost import load_boost_config
 
@@ -528,8 +481,12 @@ async def _create_activity_reward_key_ticket(
     embed = discord.Embed(
         title="🎁 Activity Reward Key",
         description=(
-            f"Congrats {member.mention}! You were randomly selected for an activity reward in **{guild.name}**.\n\n"
-            "**How to claim:**\n"
+            (
+                f"Congrats {member.mention}! You reached **{milestone:,} messages** in **{guild.name}** and earned a free premium key.\n\n"
+                if milestone
+                else f"Congrats {member.mention}! Here is your activity reward from **{guild.name}**.\n\n"
+            )
+            + "**How to claim:**\n"
             "1) Copy the key\n"
             "2) Save it somewhere safe\n"
             "3) Click **✅ I have saved my key**\n\n"
@@ -580,7 +537,7 @@ async def _create_activity_reward_key_ticket(
     return ticket_channel, None
 
 
-async def _deliver_reward(guild: discord.Guild, user_id: int, tier: str, key_value: str) -> bool:
+async def _deliver_reward(guild: discord.Guild, user_id: int, tier: str, key_value: str, milestone: Optional[int] = None) -> bool:
     user = guild.get_member(user_id)
     if user is None:
         try:
@@ -590,92 +547,14 @@ async def _deliver_reward(guild: discord.Guild, user_id: int, tier: str, key_val
     if user is None:
         return False
 
-    ticket_channel, err = await _create_activity_reward_key_ticket(guild, user, key_value=key_value, tier=tier)
+    ticket_channel, err = await _create_activity_reward_key_ticket(guild, user, key_value=key_value, tier=tier, milestone=milestone)
     if ticket_channel is None:
         print(f"[ActivityRewards] Ticket creation failed for guild={guild.id} user={user_id}: {err}")
         return False
     return True
 
 
-async def _award_user_from_rng(
-    guild: discord.Guild,
-    cfg: dict,
-    *,
-    winner_id: int,
-    min_required: int,
-    eligible_count: int,
-    event_reason: str,
-    actor_user_id: int | None = None,
-) -> tuple[bool, str]:
-    now_utc = _now()
-    tier, product = _tier_and_product()
-    key_value, err = await _request_key(product, tier, cfg)
-    if not key_value:
-        _append_reward_history(
-            guild.id,
-            {
-                "at": now_utc.isoformat(),
-                "status": "webhook_failed",
-                "winner_user_id": str(winner_id),
-                "tier": tier,
-                "min_required": min_required,
-                "eligible_count": eligible_count,
-                "reason": event_reason,
-                "error": str(err or "unknown"),
-            },
-        )
-        return False, str(err or "webhook failed")
-
-    delivered = await _deliver_reward(guild, winner_id, tier, key_value)
-    if delivered:
-        _update_winner_stats(guild.id, winner_id)
-        payload = {
-            "at": now_utc.isoformat(),
-            "status": "delivered",
-            "winner_user_id": str(winner_id),
-            "tier": tier,
-            "min_required": min_required,
-            "eligible_count": eligible_count,
-            "reason": event_reason,
-        }
-        _append_reward_history(guild.id, payload)
-        _append_reward_audit(
-            guild.id,
-            {
-                "action": "activity_reward_delivered",
-                "winner_user_id": str(winner_id),
-                "tier": tier,
-                "reason": event_reason,
-                "actor_user_id": str(actor_user_id) if actor_user_id else None,
-            },
-        )
-        return True, tier
-
-    _append_reward_history(
-        guild.id,
-        {
-            "at": now_utc.isoformat(),
-            "status": "ticket_failed",
-            "winner_user_id": str(winner_id),
-            "tier": tier,
-            "min_required": min_required,
-            "eligible_count": eligible_count,
-            "reason": event_reason,
-        },
-    )
-    _append_reward_audit(
-        guild.id,
-        {
-            "action": "activity_reward_ticket_failed",
-            "winner_user_id": str(winner_id),
-            "tier": tier,
-            "reason": event_reason,
-        },
-    )
-    return False, "ticket creation failed"
-
-
-def _update_winner_stats(guild_id: int, user_id: int) -> None:
+def _update_winner_stats(guild_id: int, user_id: int, milestone: Optional[int] = None) -> None:
     all_stats = _load_stats()
     guild_stats = all_stats.get(str(guild_id), {})
     if not isinstance(guild_stats, dict):
@@ -685,175 +564,121 @@ def _update_winner_stats(guild_id: int, user_id: int) -> None:
         row = {}
     row["last_reward_at"] = _now().isoformat()
     row["total_rewards"] = int(row.get("total_rewards", 0)) + 1
+    if milestone is not None:
+        row["last_milestone"] = max(int(row.get("last_milestone", 0) or 0), int(milestone))
     guild_stats[str(user_id)] = row
     all_stats[str(guild_id)] = guild_stats
     _save_stats(all_stats)
 
 
-async def _try_rng_reward_on_message(
+async def _award_milestone(
     guild: discord.Guild,
-    user_id: int,
     cfg: dict,
-    current_message_count: int,
-) -> None:
-    """Called when a user's message wins the per-message RNG roll. Checks cooldown/caps then awards."""
+    *,
+    user_id: int,
+    milestone: int,
+    days: int,
+    reason: str = "milestone",
+    actor_user_id: int | None = None,
+) -> tuple[bool, str]:
+    """Create a `days`-day premium key for reaching `milestone` messages and deliver it."""
     now_utc = _now()
-    cooldown_days = int(cfg.get("cooldown_days", 7))
+    tier, product = _tier_and_product(days)
+    base = {
+        "at": now_utc.isoformat(),
+        "winner_user_id": str(user_id),
+        "tier": tier,
+        "milestone": milestone,
+        "reason": reason,
+    }
+    key_value, err = await _request_key(product, tier, cfg)
+    if not key_value:
+        _append_reward_history(guild.id, {**base, "status": "webhook_failed", "error": str(err or "unknown")})
+        return False, str(err or "key request failed")
 
-    # Check personal cooldown
-    all_stats = await asyncio.to_thread(_load_stats)
-    guild_stats = all_stats.get(str(guild.id), {})
-    row = guild_stats.get(str(user_id), {}) if isinstance(guild_stats, dict) else {}
-    if cooldown_days > 0 and isinstance(row, dict):
-        last_reward_at = _parse_iso(row.get("last_reward_at"))
-        if last_reward_at and (now_utc - last_reward_at) < timedelta(days=cooldown_days):
-            return
+    delivered = await _deliver_reward(guild, user_id, tier, key_value, milestone=milestone)
+    if not delivered:
+        _append_reward_history(guild.id, {**base, "status": "ticket_failed"})
+        _append_reward_audit(guild.id, {"action": "activity_reward_ticket_failed", "winner_user_id": str(user_id), "tier": tier, "reason": reason})
+        return False, "ticket creation failed"
 
-    # Check daily/weekly budget caps
-    state = await asyncio.to_thread(_load_state)
-    guild_state = state.get(str(guild.id), {})
-    history = guild_state.get("reward_history", []) if isinstance(guild_state, dict) else []
-
-    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_start = day_start - timedelta(days=day_start.weekday())
-
-    def _count_delivered_since(start_dt: datetime) -> int:
-        return sum(
-            1 for item in history
-            if isinstance(item, dict)
-            and str(item.get("status", "")).strip().lower() == "delivered"
-            and (at := _parse_iso(item.get("at"))) is not None
-            and at >= start_dt
-        )
-
-    if _count_delivered_since(day_start) >= int(cfg.get("daily_winner_cap", 3)):
-        return
-    if _count_delivered_since(week_start) >= int(cfg.get("weekly_winner_cap", 12)):
-        return
-
-    min_threshold = max(1, int(cfg.get("min_messages_rng_threshold", 50)))
-    ok, detail = await _award_user_from_rng(
-        guild, cfg,
-        winner_id=user_id,
-        min_required=min_threshold,
-        eligible_count=1,
-        event_reason="rng_on_message",
+    await asyncio.to_thread(_update_winner_stats, guild.id, user_id, milestone)
+    _append_reward_history(guild.id, {**base, "status": "delivered"})
+    _append_reward_audit(
+        guild.id,
+        {
+            "action": "activity_reward_delivered",
+            "winner_user_id": str(user_id),
+            "tier": tier,
+            "milestone": milestone,
+            "reason": reason,
+            "actor_user_id": str(actor_user_id) if actor_user_id else None,
+        },
     )
-    if ok:
-        print(f"[ActivityRewards] RNG reward triggered by message! Delivered {detail} to user={user_id} in guild={guild.id}")
+    return True, f"{days}d"
 
 
-async def _run_draw_for_guild(guild: discord.Guild, cfg: dict) -> None:
-    now_utc = _now()
-    eligible, min_required = _eligible_users(guild.id, cfg, now_utc)
-    if not eligible:
-        _append_reward_history(
-            guild.id,
-            {
-                "at": now_utc.isoformat(),
-                "status": "skipped_no_eligible",
-                "min_required": min_required,
-                "eligible_count": 0,
-            },
-        )
-        return
-
-    winners_target = int(cfg.get("max_rewards_per_draw", 1))
-    # Budget/caps guardrail per day/week.
-    state = _load_state()
-    guild_state = state.get(str(guild.id), {})
-    if not isinstance(guild_state, dict):
-        guild_state = {}
-    history = guild_state.get("reward_history", [])
-    if not isinstance(history, list):
-        history = []
-
-    def _count_delivered_since(start_dt: datetime) -> int:
-        total = 0
-        for item in history:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("status", "")).strip().lower() != "delivered":
-                continue
-            at = _parse_iso(item.get("at"))
-            if at and at >= start_dt:
-                total += 1
-        return total
-
-    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_start = day_start - timedelta(days=day_start.weekday())
-    daily_remaining = max(0, int(cfg.get("daily_winner_cap", 3)) - _count_delivered_since(day_start))
-    weekly_remaining = max(0, int(cfg.get("weekly_winner_cap", 12)) - _count_delivered_since(week_start))
-    winners_target = min(winners_target, daily_remaining, weekly_remaining)
-    if winners_target <= 0:
-        _append_reward_history(
-            guild.id,
-            {
-                "at": now_utc.isoformat(),
-                "status": "skipped_budget_cap",
-                "daily_remaining": daily_remaining,
-                "weekly_remaining": weekly_remaining,
-            },
-        )
-        return
-    picked: set[int] = set()
-    for _ in range(winners_target):
-        remaining = [item for item in eligible if item[0] not in picked]
-        if not remaining:
-            break
-        winner_id = _pick_weighted_winner(remaining)
-        if not winner_id:
-            continue
-
-        ok, detail = await _award_user_from_rng(
-            guild,
-            cfg,
-            winner_id=winner_id,
-            min_required=min_required,
-            eligible_count=len(eligible),
-            event_reason="scheduled_draw",
-        )
-        if ok:
-            picked.add(winner_id)
-            print(f"[ActivityRewards] Delivered {detail} reward in guild={guild.id} to user={winner_id}")
+_milestone_locks: Dict[tuple[int, int], asyncio.Lock] = {}
+_milestone_retry_after: Dict[tuple[int, int], datetime] = {}
+_MAX_MILESTONES_PER_PASS = 5
 
 
-@tasks.loop(minutes=5)
-async def activity_rewards_draw_loop():
-    if _bot is None:
-        return
-    if not _env_bool("ACTIVITY_REWARDS_ENABLED", True):
-        return
-
-    state = await asyncio.to_thread(_load_state)
-    now_utc = _now()
-
-    for guild in _bot.guilds:
-        # Configured servers are checked below.
-
+async def _process_milestones(guild: discord.Guild, user_id: int, *, reason: str = "milestone") -> int:
+    """Pay out every milestone the member has reached but not yet been paid for. Returns keys delivered."""
+    lock_key = (guild.id, user_id)
+    lock = _milestone_locks.setdefault(lock_key, asyncio.Lock())
+    if lock.locked():
+        return 0
+    async with lock:
         cfg = await asyncio.to_thread(_guild_cfg, guild.id)
         if not cfg.get("enabled", True):
-            continue
+            return 0
+        retry_after = _milestone_retry_after.get(lock_key)
+        if retry_after and _now() < retry_after:
+            return 0
 
-        gstate = state.get(str(guild.id), {})
-        if not isinstance(gstate, dict):
-            gstate = {}
-        last_draw_at = _parse_iso(gstate.get("last_draw_at"))
-        interval = timedelta(minutes=int(cfg["draw_interval_minutes"]))
-        if last_draw_at and (now_utc - last_draw_at) < interval:
-            continue
+        all_stats = await asyncio.to_thread(_load_stats)
+        row = (all_stats.get(str(guild.id), {}) or {}).get(str(user_id), {})
+        if not isinstance(row, dict):
+            return 0
+        count = int(row.get("message_count", 0) or 0)
 
-        await _run_draw_for_guild(guild, cfg)
-        gstate["last_draw_at"] = now_utc.isoformat()
-        state[str(guild.id)] = gstate
+        # Members who existed before milestones: start counting from where they are now,
+        # so nobody receives a backlog of keys. Only a crossing from this point on pays out.
+        if row.get("last_milestone") is None:
+            step = max(1, int(cfg["small_every"]))
+            last = ((count - 1) // step) * step if count > 0 else 0
+        else:
+            last = int(row.get("last_milestone", 0) or 0)
 
-    await asyncio.to_thread(_save_state, state)
+        delivered = 0
+        n = last
+        end = min(count, last + 10000)
+        while n < end and delivered < _MAX_MILESTONES_PER_PASS:
+            n += 1
+            days = _milestone_days(n, cfg)
+            if not days:
+                continue
+            ok, detail = await _award_milestone(guild, cfg, user_id=user_id, milestone=n, days=days, reason=reason)
+            if not ok:
+                print(f"[ActivityRewards] Milestone {n} for user={user_id} guild={guild.id} failed: {detail}; retrying in 5 min")
+                _milestone_retry_after[lock_key] = _now() + timedelta(minutes=5)
+                return delivered
+            delivered += 1
+            print(f"[ActivityRewards] Delivered {days}d key for {n} messages to user={user_id} guild={guild.id}")
+
+        if delivered == 0 and row.get("last_milestone") is None and last > 0:
+            await asyncio.to_thread(_set_last_milestone, guild.id, user_id, last)
+        return delivered
 
 
-@activity_rewards_draw_loop.before_loop
-async def _before_activity_rewards_draw_loop():
-    if _bot is not None:
-        await _bot.wait_until_ready()
+def _set_last_milestone(guild_id: int, user_id: int, value: int) -> None:
+    all_stats = _load_stats()
+    guild_stats = all_stats.setdefault(str(guild_id), {})
+    row = guild_stats.setdefault(str(user_id), {})
+    if row.get("last_milestone") is None:
+        row["last_milestone"] = int(value)
+        _save_stats(all_stats)
 
 
 @tasks.loop(seconds=30)
@@ -1013,15 +838,20 @@ async def _track_message_activity(message: discord.Message) -> None:
     all_stats[str(guild_id)] = guild_stats
     _save_stats(all_stats)
 
-    # Per-message RNG: only someone actively sending a message right now can win.
     cfg = _guild_cfg(guild_id)
-    if cfg.get("enabled", True) and cfg.get("rng_mode_enabled", True):
-        min_threshold = max(1, int(cfg.get("min_messages_rng_threshold", 50)))
-        rng_chance = float(cfg.get("rng_chance_per_message", 0.002))
-        if message_count >= min_threshold and rng_chance > 0 and random.random() < rng_chance:
-            asyncio.create_task(
-                _try_rng_reward_on_message(message.guild, user_id, cfg, message_count)
-            )
+    if cfg.get("enabled", True) and _milestone_pending(message_count, row.get("last_milestone"), cfg):
+        asyncio.create_task(_process_milestones(message.guild, user_id))
+
+
+def _milestone_pending(count: int, last_milestone: Any, cfg: dict) -> bool:
+    """Cheap check so we only do work when a milestone has been reached and not yet paid."""
+    if last_milestone is None:
+        return count % max(1, int(cfg["small_every"])) == 0 or _milestone_days(count, cfg) is not None
+    last = int(last_milestone or 0)
+    for n in range(last + 1, min(count, last + 5000) + 1):
+        if _milestone_days(n, cfg) is not None:
+            return True
+    return False
 
 
 def get_activity_rewards_leaderboard(guild_id: int, limit: int = 15) -> list[dict]:
@@ -1059,6 +889,7 @@ def get_activity_rewards_leaderboard(guild_id: int, limit: int = 15) -> list[dic
                 "total_rewards": int(row.get("total_rewards", 0) or 0),
                 "last_message_at": row.get("last_message_at"),
                 "last_reward_at": row.get("last_reward_at"),
+                "next_milestone": _next_milestone(int(row.get("message_count", 0) or 0), _guild_cfg(guild_id))[0],
             }
         )
     rows.sort(key=lambda r: (r["message_count"], r["unique_days"], r["total_rewards"]), reverse=True)
@@ -1149,7 +980,7 @@ async def activity_test(interaction: discord.Interaction):
 
     await interaction.response.defer(ephemeral=True)
     cfg = _guild_cfg(interaction.guild.id)
-    tier, product = _tier_and_product()
+    tier, product = _tier_and_product(int(cfg["small_days"]))
     key_value, err = await _request_key(product, tier, cfg)
     if not key_value:
         await interaction.followup.send(f"Test failed: could not request key — {err}", ephemeral=True)
@@ -1166,25 +997,24 @@ async def activity_test(interaction: discord.Interaction):
 
 
 async def manual_reroll_reward(guild: discord.Guild, actor_user_id: int | None = None) -> tuple[bool, str]:
-    cfg = _guild_cfg(guild.id)
-    eligible, min_required = _eligible_users(guild.id, cfg, _now())
-    if not eligible:
-        return False, "No eligible users right now."
-    winner_id = _pick_weighted_winner(eligible)
-    if not winner_id:
-        return False, "Could not pick a winner."
-    ok, detail = await _award_user_from_rng(
-        guild,
-        cfg,
-        winner_id=winner_id,
-        min_required=min_required,
-        eligible_count=len(eligible),
-        event_reason="manual_reroll",
-        actor_user_id=actor_user_id,
-    )
-    if not ok:
-        return False, detail
-    return True, f"Manual reroll delivered {detail} key to {winner_id}."
+    """Dashboard "retry missed": pay any milestone a member reached but never received (e.g. key API was down)."""
+    stats = _load_stats().get(str(guild.id), {})
+    if not isinstance(stats, dict):
+        return False, "No activity tracked yet."
+    for key in list(_milestone_retry_after):
+        if key[0] == guild.id:
+            _milestone_retry_after.pop(key, None)
+    total = 0
+    for uid, row in list(stats.items()):
+        if not isinstance(row, dict) or row.get("last_milestone") is None:
+            continue
+        try:
+            total += await _process_milestones(guild, int(uid), reason="manual_retry")
+        except Exception as e:
+            print(f"[ActivityRewards] retry failed for {uid}: {e}")
+    if total == 0:
+        return False, "No missed rewards to deliver."
+    return True, f"Delivered {total} missed reward(s)."
 
 
 async def manual_revoke_reward(

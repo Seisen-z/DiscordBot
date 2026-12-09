@@ -12,7 +12,7 @@ import discord
 from discord.ext import commands, tasks
 from typing import Optional, Dict, Any
 
-from modules.utils import load_json, save_json, _as_int
+from modules.utils import load_json, save_json, _as_int, parse_embed_color
 from modules.post_state import auto_posts_lock
 from modules.dashboard_handlers import resolve_local_asset, resolve_trigger_channel
 
@@ -73,7 +73,7 @@ async def execute_auto_post_send(guild: discord.Guild, data: dict) -> tuple[bool
         if msg_content:
             parts.append(msg_content)
 
-        main_embed = discord.Embed(title=title, description=desc, color=discord.Color.from_str("#3b82f6"))
+        main_embed = discord.Embed(title=title, description=desc, color=parse_embed_color(data.get("color"), "#3b82f6"))
         if thumb:
             main_embed.set_thumbnail(url=thumb)
         if image:

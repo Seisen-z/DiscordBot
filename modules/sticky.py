@@ -6,6 +6,7 @@ Sticky messages – config, modal, slash commands, and message handler logic.
 from __future__ import annotations
 
 import discord
+from modules.utils import parse_embed_color
 from discord import app_commands
 
 from modules.utils import load_json, save_json, STICKY_FILE
@@ -107,7 +108,7 @@ async def handle_sticky_message(message: discord.Message, bot_user: discord.Clie
     sticky_cfg = sticky[guild_id][channel_id]
     sticky_title = sticky_cfg.get("title") if isinstance(sticky_cfg, dict) else None
     sticky_msg = sticky_cfg.get("content", "") if isinstance(sticky_cfg, dict) else sticky_cfg
-    sticky_color = sticky_cfg.get("color", 0x5865F2) if isinstance(sticky_cfg, dict) else 0x5865F2
+    sticky_color = parse_embed_color(sticky_cfg.get("color") if isinstance(sticky_cfg, dict) else None, "#5865F2")
     last_message_id = sticky_cfg.get("last_message_id") if isinstance(sticky_cfg, dict) else None
 
     deleted = False

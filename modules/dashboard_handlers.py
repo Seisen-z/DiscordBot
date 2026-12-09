@@ -49,7 +49,7 @@ def resolve_local_asset(url: str, files_list: list, guild_id: int | str) -> str 
     except (OSError, RuntimeError, ValueError):
         return None
 
-from modules.utils import load_json, save_json, _as_int
+from modules.utils import load_json, save_json, _as_int, parse_embed_color
 from modules.tickets import load_ticket_config, save_ticket_config, CreateTicketView
 from modules.reaction_roles import load_reaction_roles, save_reaction_roles, build_reaction_role_embed
 from modules.select_menu_roles import build_select_menu_embed, SelectMenuRoleView, load_select_menu_roles, save_select_menu_roles
@@ -372,7 +372,7 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
                         card_header = "attachment://announcement-cover.png"
                         embed_title = ""
             if not use_card:
-                main_embed = discord.Embed(title=embed_title, description=embed_desc, color=discord.Color.from_str("#f47fff"))
+                main_embed = discord.Embed(title=embed_title, description=embed_desc, color=parse_embed_color(data.get("color"), "#f47fff"))
                 if thumb:
                     main_embed.set_thumbnail(url=thumb)
 
@@ -430,7 +430,7 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
                 except Exception as card_err:
                     # Never lose the announcement: post a normal embed with the cover as its picture instead
                     print(f"[Announcement] Card layout failed, posting a normal embed instead: {card_err}")
-                    fallback_embed = discord.Embed(title=title, description=embed_desc, color=discord.Color.from_str("#f47fff"))
+                    fallback_embed = discord.Embed(title=title, description=embed_desc, color=parse_embed_color(data.get("color"), "#f47fff"))
                     if thumb and str(thumb).startswith("http"):
                         fallback_embed.set_thumbnail(url=thumb)
                     fallback_embed.set_image(url=cover_url)
@@ -608,8 +608,7 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
 
             title = payload.get("title")
             content = payload.get("content", "")
-            color = payload.get("color", 5793266)
-            embed = discord.Embed(description=content, color=discord.Color(color))
+            embed = discord.Embed(description=content, color=parse_embed_color(payload.get("color"), "#5865F2"))
             if title:
                 embed.title = title
 
@@ -1075,10 +1074,10 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
                 color=discord.Color.blue(),
                 timestamp=datetime.now(timezone.utc)
             )
-            embed.add_field(name="Action", value="Simulated Draw", inline=False)
+            embed.add_field(name="Action", value="Simulated milestone reward", inline=False)
             embed.add_field(name="Winner", value=f"<@{member.id if member else payload.get('user_id', 1234567890)}>", inline=True)
             embed.add_field(name="Tier", value=tier_display, inline=True)
-            embed.add_field(name="Reason", value="Random Activity Draw", inline=True)
+            embed.add_field(name="Reason", value="Message milestone (test)", inline=True)
             embed.set_footer(text="Testing Activity Rewards Logging")
 
             try:

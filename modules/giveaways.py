@@ -463,7 +463,7 @@ async def _request_giveaway_key_from_webhook(key_tier: str) -> tuple[str | None,
     tier = _normalize_giveaway_key_tier(key_tier)
     if tier == "none":
         return None, "No key tier configured."
-    return await create_key(premium=True, days=GIVEAWAY_KEY_DAYS[tier])
+    return await create_key(premium=False, days=GIVEAWAY_KEY_DAYS[tier], expiry_on_first_use=False)
 
 
 # ── Claim Button View ─────────────────────────────────────────────────────────

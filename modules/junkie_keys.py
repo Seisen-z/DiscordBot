@@ -20,8 +20,12 @@ import aiohttp
 API_URL = "https://api.jnkie.com/api/v2/keys"
 
 
-async def create_key(*, premium: bool = True, days: int | None = None) -> tuple[str | None, str | None]:
-    """Create one key. days=None creates a lifetime key. Returns (key, error)."""
+async def create_key(*, premium: bool = True, days: int | None = None,
+                     expiry_on_first_use: bool = True) -> tuple[str | None, str | None]:
+    """Create one key. days=None creates a lifetime key. Returns (key, error).
+
+    expiry_on_first_use=False starts the duration at creation instead of first redeem.
+    """
     token = os.getenv("JUNKIE_API_KEY", "").strip()
     prefix = "JUNKIE" if premium else "JUNKIE_REGULAR"
     provider_id = os.getenv(f"{prefix}_PROVIDER_ID", "").strip()
@@ -34,7 +38,7 @@ async def create_key(*, premium: bool = True, days: int | None = None) -> tuple[
     payload: dict = {"provider_id": int(provider_id), "is_premium": premium}
     if days:
         payload["validity_minutes"] = int(days) * 1440
-        payload["expiry_on_first_use"] = True
+        payload["expiry_on_first_use"] = bool(expiry_on_first_use)
     else:
         payload["validity_minutes"] = 0  # forever
     if service_id.isdecimal():
