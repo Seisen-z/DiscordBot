@@ -8,9 +8,9 @@ Rolls are earned, not unlimited:
   - 1 extra roll every `messages_per_roll` activity messages (from Activity Rewards stats)
   - bonus rolls won in-game
 Prizes:
-  - 7 7 7   -> a prize of N days (default 2). The winner picks from a dropdown:
+  - 7 7 7   -> a prize of N days (default 7 = 1 week). The winner picks from a dropdown:
                extend one of their existing keys, or get a brand-new key.
-  - 🔑 🔑 🔑 -> "Key Reroll": a free spin with boosted key odds
+  - 🔑 🔑 🔑 -> a smaller prize (default 2 days), same claim dropdown
 """
 
 from __future__ import annotations
@@ -35,10 +35,10 @@ DEFAULT_CONFIG = {
     "daily_rolls": 1,
     "messages_per_roll": 100,
     "jackpot_chance": 0.002,   # 0.2% per spin
-    "reroll_chance": 0.02,     # 2% per spin to land the Key Reroll
-    "reroll_boost": 5.0,       # jackpot odds multiplier on the reroll spin
+    "key_chance": 0.03,        # 3% per spin to land 🔑🔑🔑
     "pity": 400,               # guaranteed prize after this many spins without one
-    "key_days": 2,               # days won on a 777
+    "jackpot_days": 7,           # days won on 777
+    "key_days": 2,               # days won on 🔑🔑🔑
     "max_keys_per_week": 1,
     "bonus_rolls_on_cap": 5,
     "log_channel_id": None,
@@ -65,10 +65,11 @@ def _cfg(guild_id) -> dict:
     if isinstance(row, dict):
         cfg.update({k: row[k] for k in DEFAULT_CONFIG if k in row})
     cfg["jackpot_chance"] = min(max(float(cfg["jackpot_chance"]), 0.0), 1.0)
-    cfg["reroll_chance"] = min(max(float(cfg["reroll_chance"]), 0.0), 1.0)
-    for k in ("daily_rolls", "messages_per_roll", "pity", "key_days", "max_keys_per_week", "bonus_rolls_on_cap"):
+    cfg["key_chance"] = min(max(float(cfg["key_chance"]), 0.0), 1.0)
+    for k in ("daily_rolls", "messages_per_roll", "pity", "key_days", "jackpot_days", "max_keys_per_week", "bonus_rolls_on_cap"):
         cfg[k] = max(0, int(cfg[k] or 0))
     cfg["key_days"] = cfg["key_days"] or 2
+    cfg["jackpot_days"] = cfg["jackpot_days"] or 7
     for k in ("allowed_channel_ids", "allowed_role_ids"):
         v = cfg.get(k)
         cfg[k] = [str(x) for x in v if str(x).isdigit()] if isinstance(v, list) else []
@@ -113,7 +114,7 @@ def _user_state(state: dict, guild_id, user_id) -> dict:
         {
             "day": "", "daily_used": 0, "earned_used": 0, "bonus": 0, "free_boost": 0,
             "pity": 0, "total_spins": 0, "keys_won": 0, "key_times": [],
-            "pending_prize": 0, "keys": [],
+            "pending_prize": 0, "pending_kind": "", "keys": [],
         },
     )
 
@@ -135,7 +136,7 @@ def _rolls(cfg: dict, st: dict, guild_id, user_id) -> dict:
     per = cfg["messages_per_roll"]
     earned_total = (_message_count(guild_id, user_id) // per) if per else 0
     earned = max(0, earned_total - int(st.get("earned_used", 0)))
-    bonus = int(st.get("bonus", 0)) + int(st.get("free_boost", 0))
+    bonus = int(st.get("bonus", 0))
     return {"daily": daily, "earned": earned, "bonus": bonus, "total": daily + earned + bonus}
 
 
@@ -165,14 +166,14 @@ def _filler_row() -> list[str]:
     return [_rng.choice(FILLERS) for _ in range(3)]
 
 
-def _decide(cfg: dict, st: dict, boosted: bool) -> tuple[str, list[str]]:
-    """Returns (outcome, reels). outcome: jackpot | reroll | pair | miss."""
-    chance = cfg["jackpot_chance"] * (cfg["reroll_boost"] if boosted else 1.0)
+def _decide(cfg: dict, st: dict, boosted: bool = False) -> tuple[str, list[str]]:
+    """Returns (outcome, reels). outcome: jackpot | key | pair | miss."""
+    chance = cfg["jackpot_chance"]
     pity_hit = cfg["pity"] and int(st.get("pity", 0)) + 1 >= cfg["pity"]
     if pity_hit or _rng.random() < chance:
         return "jackpot", [SEVEN] * 3
-    if not boosted and _rng.random() < cfg["reroll_chance"]:
-        return "reroll", [KEY] * 3
+    if _rng.random() < cfg["key_chance"]:
+        return "key", [KEY] * 3
     reels = _filler_row()
     # near-miss flavour: sometimes show two sevens (never three, never a key triple)
     roll = _rng.random()
@@ -202,24 +203,25 @@ def _blur() -> list[str]:
     return [_rng.choice(FILLERS + [SEVEN, KEY]) for _ in range(3)]
 
 
+def _days_label(days: int) -> str:
+    return "1 week" if days == 7 else (f"{days // 7} weeks" if days % 7 == 0 and days > 7 else f"{days} days")
+
+
 def _panel_embed(cfg: dict, st: dict, member, guild_id, *, reels=None, note: str = "", color=0x5865F2) -> discord.Embed:
     r = _rolls(cfg, st, guild_id, member.id)
-    boost = int(st.get("free_boost", 0)) > 0
-    bonus = r["bonus"] - int(st.get("free_boost", 0))
+    bonus = r["bonus"]
     lines = []
     if note:
         lines.append(note)
         lines.append("")
-    if boost:
-        lines.append("🔑 **Free boosted spin ready!**")
-    lines.append(f"🎟️ **{r['total'] - (1 if boost else 0)}** rolls left · {r['daily']} daily · {r['earned']} earned · {bonus} bonus")
+    lines.append(f"🎟️ **{r['total']}** rolls left · {r['daily']} daily · {r['earned']} earned · {bonus} bonus")
     pity = cfg["pity"]
     extra = f"🍀 Pity `{int(st.get('pity', 0))}/{pity}`  ·  " if pity else ""
     lines.append(f"{extra}🏆 Won `{int(st.get('keys_won', 0))}`")
     e = discord.Embed(description="\n".join(lines), color=color)
     e.set_author(name=f"{member.display_name}'s key machine", icon_url=member.display_avatar.url)
     e.set_image(url="attachment://slots.png")
-    e.set_footer(text=f"7️⃣7️⃣7️⃣ = +{cfg['key_days']} days  ·  🔑🔑🔑 = free boosted spin")
+    e.set_footer(text=f"7️⃣7️⃣7️⃣ = {_days_label(cfg['jackpot_days'])}  ·  🔑🔑🔑 = {_days_label(cfg['key_days'])}")
     return e
 
 
@@ -227,7 +229,7 @@ async def _frame(cfg, st, member, guild_id, *, reels=None, locked: int = 3, mode
                  note: str = "", color=0x5865F2) -> dict:
     """Embed + freshly rendered machine image, as kwargs for edit_message / edit_original_response."""
     reels = reels or [SEVEN, SEVEN, SEVEN]
-    buf = await asyncio.to_thread(slots_art.render, reels, locked=locked, mode=mode, days=cfg["key_days"])
+    buf = await asyncio.to_thread(slots_art.render, reels, locked=locked, mode=mode, days=cfg["jackpot_days"])
     return {
         "embed": _panel_embed(cfg, st, member, guild_id, reels=reels, note=note, color=color),
         "attachments": [discord.File(buf, "slots.png")],
@@ -289,12 +291,8 @@ class SlotsView(discord.ui.View):
                 )
                 return
 
-            boosted = int(st.get("free_boost", 0)) > 0
-            outcome, reels = _decide(cfg, st, boosted)
-            if boosted:
-                st["free_boost"] = max(0, int(st.get("free_boost", 0)) - 1)
-            else:
-                _consume(st, r)
+            outcome, reels = _decide(cfg, st)
+            _consume(st, r)
             st["total_spins"] = int(st.get("total_spins", 0)) + 1
             st["pity"] = int(st.get("pity", 0)) + 1
 
@@ -310,12 +308,16 @@ class SlotsView(discord.ui.View):
                 else:
                     award_key = True
                     st["pity"] = 0
-                    st["pending_prize"] = cfg["key_days"]
+                    st["pending_prize"] = cfg["jackpot_days"]
+                    st["pending_kind"] = "jackpot"
                     color = 0xF1C40F
-                    note = f"**JACKPOT!** You won **+{cfg['key_days']} days** of premium!"
-            elif outcome == "reroll":
-                st["free_boost"] = int(st.get("free_boost", 0)) + 1
-                note, color = "**Key Reroll!** A free spin with boosted key odds is waiting.", 0x2ECC71
+                    note = f"**JACKPOT!** You won **{_days_label(cfg['jackpot_days'])}** of premium!"
+            elif outcome == "key":
+                award_key = True
+                st["pending_prize"] = cfg["key_days"]
+                st["pending_kind"] = "key"
+                color = 0x2ECC71
+                note = f"**KEY WIN!** You won **{_days_label(cfg['key_days'])}** of premium!"
             elif outcome == "pair":
                 note = "😮 **So close…**"
             else:
@@ -345,7 +347,7 @@ class SlotsView(discord.ui.View):
 
         try:
             await interaction.edit_original_response(
-                **await _frame(cfg, st, self.owner, self.guild_id, reels=reels, mode={"jackpot": "win", "reroll": "reroll", "pair": "pair"}.get(outcome, "miss"),
+                **await _frame(cfg, st, self.owner, self.guild_id, reels=reels, mode={"jackpot": "win", "key": "key", "pair": "pair"}.get(outcome, "miss"),
                                note=note, color=color),
                 view=self)
         except Exception:
@@ -399,8 +401,8 @@ async def _describe_keys(keys: list[str]) -> list[tuple[str, str]]:
         if isinstance(res, Exception) or res[0] is None:
             continue
         rec = res[0]
-        if rec.get("is_invalidated") is True:
-            continue
+        if rec.get("is_invalidated") is True or rec.get("is_premium") is not True:
+            continue  # only premium keys can be extended
         exp, label = key_expiry(rec)
         if exp is not None:
             left = exp - now
@@ -458,7 +460,9 @@ class ClaimView(discord.ui.View):
                 return
             st["pending_prize"] = 0
             st["keys_won"] = int(st.get("keys_won", 0)) + 1
-            st.setdefault("key_times", []).append(_now().isoformat())
+            if st.get("pending_kind") != "key":  # only 777 wins count toward the weekly cap
+                st.setdefault("key_times", []).append(_now().isoformat())
+            st["pending_kind"] = ""
             if choice == "new":
                 st.setdefault("keys", []).append({"key": key, "days": days, "at": _now().isoformat()})
             save_json(SLOTS_STATE_FILE, state)
@@ -539,10 +543,12 @@ def _register_commands(bot):
         enabled="Turn the machine on or off",
         daily_rolls="Free rolls per member per day",
         messages_per_roll="Messages needed for one extra roll (0 = off)",
-        jackpot_percent="777 chance per spin, in percent (e.g. 0.5)",
-        pity="Guaranteed key after this many spins without one (0 = off)",
-        key_days="Days won on a 777 (extend a key or new key)",
-        max_keys_per_week="Max keys one member can win per week (0 = unlimited)",
+        jackpot_percent="777 chance per spin, in percent (e.g. 0.2)",
+        key_percent="🔑🔑🔑 chance per spin, in percent (e.g. 3)",
+        jackpot_days="Days won on 777 (7 = 1 week)",
+        key_days="Days won on 🔑🔑🔑 (e.g. 2)",
+        pity="Guaranteed 777 after this many spins without one (0 = off)",
+        max_keys_per_week="Max 777 wins one member can get per week (0 = unlimited)",
         log_channel="Where to announce winners",
     )
     @app_commands.checks.has_permissions(manage_guild=True)
@@ -552,6 +558,8 @@ def _register_commands(bot):
         daily_rolls: app_commands.Range[int, 0, 50] | None = None,
         messages_per_roll: app_commands.Range[int, 0, 100000] | None = None,
         jackpot_percent: app_commands.Range[float, 0.0, 100.0] | None = None,
+        key_percent: app_commands.Range[float, 0.0, 100.0] | None = None,
+        jackpot_days: app_commands.Range[int, 1, 365] | None = None,
         pity: app_commands.Range[int, 0, 10000] | None = None,
         key_days: app_commands.Range[int, 1, 365] | None = None,
         max_keys_per_week: app_commands.Range[int, 0, 50] | None = None,
@@ -562,6 +570,8 @@ def _register_commands(bot):
         if daily_rolls is not None: patch["daily_rolls"] = daily_rolls
         if messages_per_roll is not None: patch["messages_per_roll"] = messages_per_roll
         if jackpot_percent is not None: patch["jackpot_chance"] = jackpot_percent / 100.0
+        if key_percent is not None: patch["key_chance"] = key_percent / 100.0
+        if jackpot_days is not None: patch["jackpot_days"] = jackpot_days
         if pity is not None: patch["pity"] = pity
         if key_days is not None: patch["key_days"] = key_days
         if max_keys_per_week is not None: patch["max_keys_per_week"] = max_keys_per_week
@@ -571,8 +581,9 @@ def _register_commands(bot):
             "🎰 **777 Key Machine**\n"
             f"Enabled: **{cfg['enabled']}** · Daily rolls: **{cfg['daily_rolls']}** · "
             f"1 roll / **{cfg['messages_per_roll']}** msgs\n"
-            f"777 odds: **{cfg['jackpot_chance'] * 100:.2f}%** · Pity: **{cfg['pity']}** · "
-            f"Key: **{cfg['key_days']}d** · Weekly cap: **{cfg['max_keys_per_week']}**\n"
+            f"777: **{cfg['jackpot_chance'] * 100:.2f}%** → **{cfg['jackpot_days']}d** · "
+            f"🔑🔑🔑: **{cfg['key_chance'] * 100:.2f}%** → **{cfg['key_days']}d**\n"
+            f"Pity: **{cfg['pity']}** · 777 weekly cap: **{cfg['max_keys_per_week']}**\n"
             "Log channel: " + (f"<#{cfg['log_channel_id']}>" if cfg["log_channel_id"] else "none"),
             ephemeral=True,
         )

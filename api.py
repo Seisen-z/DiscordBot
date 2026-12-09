@@ -3728,8 +3728,8 @@ async def update_vouch(guild_id: str, config: Dict[str, Any]):
 
 # 777 Key Machine
 _SLOTS_FIELDS = (
-    "enabled", "daily_rolls", "messages_per_roll", "jackpot_chance", "reroll_chance", "pity",
-    "key_days", "max_keys_per_week", "bonus_rolls_on_cap", "log_channel_id",
+    "enabled", "daily_rolls", "messages_per_roll", "jackpot_chance", "key_chance", "pity",
+    "key_days", "jackpot_days", "max_keys_per_week", "bonus_rolls_on_cap", "log_channel_id",
     "allowed_channel_ids", "allowed_role_ids",
 )
 
@@ -3752,7 +3752,7 @@ async def update_slots(guild_id: str, config: Dict[str, Any]):
         v = config[k]
         if k == "enabled":
             patch[k] = bool(v)
-        elif k in ("jackpot_chance", "reroll_chance"):
+        elif k in ("jackpot_chance", "key_chance"):
             patch[k] = min(max(float(v), 0.0), 1.0)
         elif k == "log_channel_id":
             patch[k] = int(v) if v and str(v).isdigit() else None

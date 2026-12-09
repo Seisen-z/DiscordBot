@@ -226,10 +226,10 @@ def _card(sym: str | None, *, spinning: bool, accent, lit: bool, scale: int) -> 
 
 def render(reels: list[str], *, locked: int = 3, mode: str = "idle", days: int = 2) -> io.BytesIO:
     """reels: three emoji symbols. locked: how many reels (left→right) are stopped.
-    mode: idle | spin | win | reroll | pair | miss."""
+    mode: idle | spin | win | key | pair | miss."""
     names = [SYMBOLS.get(r, "star") for r in reels]
-    accent = {"win": GOLD, "reroll": GREEN, "pair": INDIGO}.get(mode, INDIGO)
-    lit_all = mode in ("win", "reroll")
+    accent = {"win": GOLD, "key": GREEN, "pair": INDIGO}.get(mode, INDIGO)
+    lit_all = mode in ("win", "key")
 
     w, h = W * S, H * S
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -251,13 +251,13 @@ def render(reels: list[str], *, locked: int = 3, mode: str = "idle", days: int =
     for ch in "777 KEY MACHINE":
         d.text((x, 24 * S), ch, font=f_small, fill=(160, 166, 200, 255))
         x += int(d.textlength(ch, font=f_small)) + 3 * S
-    label = {"win": "JACKPOT", "reroll": "FREE SPIN", "spin": "SPINNING"}.get(mode, f"+{days} DAYS")
-    pill_col = {"win": GOLD, "reroll": GREEN, "spin": INDIGO}.get(mode, (88, 92, 125))
+    label = {"win": "JACKPOT", "key": "KEY WIN", "spin": "SPINNING"}.get(mode, "1 WEEK" if days == 7 else f"+{days} DAYS")
+    pill_col = {"win": GOLD, "key": GREEN, "spin": INDIGO}.get(mode, (88, 92, 125))
     f_pill = _font(15 * S)
     tw = int(d.textlength(label, font=f_pill))
     px1, py1 = w - 40 * S, 22 * S
     d.rounded_rectangle((px1 - tw - 28 * S, py1, px1, py1 + 30 * S), radius=15 * S, fill=pill_col + (255,))
-    ink = (20, 20, 28, 255) if mode in ("win", "reroll") else (245, 246, 255, 255)
+    ink = (20, 20, 28, 255) if mode in ("win", "key") else (245, 246, 255, 255)
     d.text((px1 - tw - 14 * S, py1 + 5 * S), label, font=f_pill, fill=ink)
 
     # reels
