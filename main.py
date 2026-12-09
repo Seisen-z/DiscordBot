@@ -160,6 +160,7 @@ import modules.boost as boost
 import modules.sticky as sticky
 import modules.moderation as moderation
 import modules.vouch as vouch
+import modules.slots as slots
 import modules.access_control as access_control
 import modules.autoreply as autoreply
 import modules.reaction_roles as reaction_roles
@@ -208,6 +209,7 @@ def register_all_modules():
     sticky.register(bot)
     moderation.register(bot)
     vouch.register(bot)
+    slots.register(bot)
     access_control.register(bot)
     autoreply.register(bot)
     reaction_roles.register(bot)

@@ -3726,6 +3726,62 @@ async def update_vouch(guild_id: str, config: Dict[str, Any]):
     save_json("vouch_configs", data)
     return {"status": "success"}
 
+# 777 Key Machine
+_SLOTS_FIELDS = (
+    "enabled", "daily_rolls", "messages_per_roll", "jackpot_chance", "reroll_chance", "pity",
+    "key_days", "max_keys_per_week", "bonus_rolls_on_cap", "log_channel_id",
+    "allowed_channel_ids", "allowed_role_ids",
+)
+
+
+@app.get("/api/guilds/{guild_id}/slots")
+@app.get("/api/bot/guilds/{guild_id}/slots")
+async def get_slots(guild_id: str):
+    from modules.slots import _cfg
+    return stringify_ids(_cfg(guild_id))
+
+
+@app.put("/api/guilds/{guild_id}/slots")
+@app.put("/api/bot/guilds/{guild_id}/slots")
+async def update_slots(guild_id: str, config: Dict[str, Any]):
+    from modules.slots import _save_cfg
+    patch: Dict[str, Any] = {}
+    for k in _SLOTS_FIELDS:
+        if k not in config:
+            continue
+        v = config[k]
+        if k == "enabled":
+            patch[k] = bool(v)
+        elif k in ("jackpot_chance", "reroll_chance"):
+            patch[k] = min(max(float(v), 0.0), 1.0)
+        elif k == "log_channel_id":
+            patch[k] = int(v) if v and str(v).isdigit() else None
+        elif k in ("allowed_channel_ids", "allowed_role_ids"):
+            patch[k] = [str(x) for x in (v or []) if str(x).isdigit()][:100]
+        else:
+            patch[k] = max(0, int(v))
+    return stringify_ids(_save_cfg(guild_id, patch))
+
+
+@app.get("/api/guilds/{guild_id}/slots/stats")
+@app.get("/api/bot/guilds/{guild_id}/slots/stats")
+async def get_slots_stats(guild_id: str):
+    users = (load_json("slots_states", {}) or {}).get(str(guild_id), {})
+    rows = [
+        {"user_id": uid, "keys_won": int(r.get("keys_won", 0)), "total_spins": int(r.get("total_spins", 0)),
+         "pity": int(r.get("pity", 0)), "pending_prize": int(r.get("pending_prize", 0))}
+        for uid, r in users.items() if isinstance(r, dict)
+    ]
+    rows.sort(key=lambda r: (r["keys_won"], r["total_spins"]), reverse=True)
+    return stringify_ids({
+        "players": len(rows),
+        "total_spins": sum(r["total_spins"] for r in rows),
+        "keys_won": sum(r["keys_won"] for r in rows),
+        "pending": sum(1 for r in rows if r["pending_prize"] > 0),
+        "top": rows[:10],
+    })
+
+
 class CommandAccessConfig(BaseModel):
     commands: Dict[str, List[str]]
 
