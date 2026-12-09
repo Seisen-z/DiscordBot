@@ -25,6 +25,7 @@ from discord import app_commands
 
 from modules.utils import load_json, save_json
 from modules.junkie_keys import create_key
+from modules import slots_art
 
 SLOTS_CONFIG_FILE = "slots_configs"
 SLOTS_STATE_FILE = "slots_states"
@@ -48,7 +49,6 @@ DEFAULT_CONFIG = {
 FILLERS = ["🍒", "🍋", "🔔", "⭐", "💎"]
 SEVEN = "7️⃣"
 KEY = "🔑"
-SPIN = "🎰"
 
 _locks: dict[str, asyncio.Lock] = {}
 _rng = secrets.SystemRandom()
@@ -198,32 +198,40 @@ def _lock(guild_id, user_id) -> asyncio.Lock:
     return lk
 
 
-def _machine(reels: list[str], *, spinning: int = 0) -> str:
-    cells = [(SPIN if i >= 3 - spinning and spinning else reels[i]) for i in range(3)]
-    return "```\n╔═══════════════╗\n║  " + "   ".join(cells) + "  ║\n╚═══════════════╝\n```"
+def _blur() -> list[str]:
+    return [_rng.choice(FILLERS + [SEVEN, KEY]) for _ in range(3)]
 
 
 def _panel_embed(cfg: dict, st: dict, member, guild_id, *, reels=None, note: str = "", color=0x5865F2) -> discord.Embed:
     r = _rolls(cfg, st, guild_id, member.id)
-    e = discord.Embed(title="🎰 777 Key Machine", color=color)
-    e.description = _machine(reels or [SEVEN, SEVEN, SEVEN]) + (note + "\n" if note else "")
     boost = int(st.get("free_boost", 0)) > 0
-    e.add_field(
-        name="Rolls",
-        value=(f"🔑 **Key Reroll ready!** (boosted odds)\n" if boost else "")
-        + f"Daily **{r['daily']}** · Earned **{r['earned']}** · Bonus **{r['bonus'] - int(st.get('free_boost', 0))}**",
-        inline=False,
-    )
+    bonus = r["bonus"] - int(st.get("free_boost", 0))
+    lines = []
+    if note:
+        lines.append(note)
+        lines.append("")
+    if boost:
+        lines.append("🔑 **Free boosted spin ready!**")
+    lines.append(f"🎟️ **{r['total'] - (1 if boost else 0)}** rolls left · {r['daily']} daily · {r['earned']} earned · {bonus} bonus")
     pity = cfg["pity"]
-    if pity:
-        e.add_field(name="Pity", value=f"{int(st.get('pity', 0))}/{pity} spins to a guaranteed key", inline=True)
-    e.add_field(name="Keys won", value=str(int(st.get("keys_won", 0))), inline=True)
-    e.set_footer(
-        text=f"7️⃣7️⃣7️⃣ = +{cfg['key_days']} days (extend a key or new key) · 🔑🔑🔑 = Key Reroll · "
-        f"+1 roll per {cfg['messages_per_roll']} messages"
-    )
-    e.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+    extra = f"🍀 Pity `{int(st.get('pity', 0))}/{pity}`  ·  " if pity else ""
+    lines.append(f"{extra}🏆 Won `{int(st.get('keys_won', 0))}`")
+    e = discord.Embed(description="\n".join(lines), color=color)
+    e.set_author(name=f"{member.display_name}'s key machine", icon_url=member.display_avatar.url)
+    e.set_image(url="attachment://slots.png")
+    e.set_footer(text=f"7️⃣7️⃣7️⃣ = +{cfg['key_days']} days  ·  🔑🔑🔑 = free boosted spin")
     return e
+
+
+async def _frame(cfg, st, member, guild_id, *, reels=None, locked: int = 3, mode: str = "idle",
+                 note: str = "", color=0x5865F2) -> dict:
+    """Embed + freshly rendered machine image, as kwargs for edit_message / edit_original_response."""
+    reels = reels or [SEVEN, SEVEN, SEVEN]
+    buf = await asyncio.to_thread(slots_art.render, reels, locked=locked, mode=mode, days=cfg["key_days"])
+    return {
+        "embed": _panel_embed(cfg, st, member, guild_id, reels=reels, note=note, color=color),
+        "attachments": [discord.File(buf, "slots.png")],
+    }
 
 
 class SlotsView(discord.ui.View):
@@ -309,23 +317,24 @@ class SlotsView(discord.ui.View):
                 st["free_boost"] = int(st.get("free_boost", 0)) + 1
                 note, color = "**Key Reroll!** A free spin with boosted key odds is waiting.", 0x2ECC71
             elif outcome == "pair":
-                note = "So close…"
+                note = "😮 **So close…**"
             else:
-                note = "No luck. Spin again!"
+                note = "**No luck. Spin again!**"
             save_json(SLOTS_STATE_FILE, state)
 
         # Animate (state already saved, so closing/aborting can't change the result).
+        spin_note = "🎰 **Spinning…**"
         await interaction.response.edit_message(
-            embed=_panel_embed(cfg, st, self.owner, self.guild_id, reels=reels, note="Spinning…"),
+            **await _frame(cfg, st, self.owner, self.guild_id, reels=_blur(), locked=0, mode="spin", note=spin_note),
             view=None,
         )
         try:
-            for revealed in (0, 1, 2):
-                await asyncio.sleep(0.8)
-                shown = [reels[i] if i <= revealed else SPIN for i in range(3)]
+            for shown, locked in ((_blur(), 0), (reels, 1), (reels, 2)):
                 await interaction.edit_original_response(
-                    embed=_panel_embed(cfg, st, self.owner, self.guild_id, reels=shown, note="Spinning…")
+                    **await _frame(cfg, st, self.owner, self.guild_id, reels=shown, locked=locked,
+                                   mode="spin", note=spin_note)
                 )
+                await asyncio.sleep(0.25)
         except Exception:
             pass
 
@@ -334,9 +343,11 @@ class SlotsView(discord.ui.View):
             await _show_claim(interaction, cfg, self.owner, self.guild_id, edit=False, note=note, reels=reels)
             return
 
-        final = _panel_embed(cfg, st, self.owner, self.guild_id, reels=reels, note=note, color=color)
         try:
-            await interaction.edit_original_response(embed=final, view=self)
+            await interaction.edit_original_response(
+                **await _frame(cfg, st, self.owner, self.guild_id, reels=reels, mode={"jackpot": "win", "reroll": "reroll", "pair": "pair"}.get(outcome, "miss"),
+                               note=note, color=color),
+                view=self)
         except Exception:
             pass
 
@@ -347,13 +358,13 @@ class SlotsView(discord.ui.View):
         st = _user_state(state, self.guild_id, self.owner.id)
         save_json(SLOTS_STATE_FILE, state)
         await interaction.response.edit_message(
-            embed=_panel_embed(cfg, st, self.owner, self.guild_id), view=self
+            **await _frame(cfg, st, self.owner, self.guild_id), view=self
         )
 
     @discord.ui.button(label="Close", emoji="✖️", style=discord.ButtonStyle.danger)
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.stop()
-        await interaction.response.edit_message(content="Game closed.", embed=None, view=None)
+        await interaction.response.edit_message(content="Game closed.", embed=None, attachments=[], view=None)
 
 
 def _mask(key: str) -> str:
@@ -462,7 +473,7 @@ class ClaimView(discord.ui.View):
         view = SlotsView(self.owner, self.guild_id)
         view.message = interaction.message
         await interaction.edit_original_response(
-            embed=_panel_embed(cfg, st, self.owner, self.guild_id, note=summary, color=0x2ECC71), view=view)
+            **await _frame(cfg, st, self.owner, self.guild_id, note=summary, color=0x2ECC71), view=view)
         try:
             await interaction.followup.send(body, ephemeral=True)
         except Exception:
@@ -488,12 +499,12 @@ async def _show_claim(interaction, cfg, owner, guild_id, *, edit: bool, note: st
     days = int(st.get("pending_prize", 0))
     rows = await _describe_keys(_owned_keys(guild_id, owner.id, st))
     view = ClaimView(owner, guild_id, days, rows)
-    embed = _panel_embed(cfg, st, owner, guild_id, reels=reels,
-                         note=(note + "\n" if note else "") + "🎁 **Choose how to claim it** below.", color=0xF1C40F)
+    kw = await _frame(cfg, st, owner, guild_id, reels=reels or [SEVEN] * 3, mode="win",
+                      note=(note + "\n" if note else "") + "🎁 **Choose how to claim it** below.", color=0xF1C40F)
     if edit:
-        await interaction.response.edit_message(embed=embed, view=view)
+        await interaction.response.edit_message(**kw, view=view)
     else:
-        await interaction.edit_original_response(embed=embed, view=view)
+        await interaction.edit_original_response(**kw, view=view)
 
 
 def _register_commands(bot):
@@ -516,9 +527,8 @@ def _register_commands(bot):
             await _show_claim(interaction, cfg, interaction.user, interaction.guild_id, edit=False)
             return
         view = SlotsView(interaction.user, interaction.guild_id)
-        await interaction.response.send_message(
-            embed=_panel_embed(cfg, st, interaction.user, interaction.guild_id), view=view
-        )
+        kw = await _frame(cfg, st, interaction.user, interaction.guild_id)
+        await interaction.response.send_message(embed=kw["embed"], file=kw["attachments"][0], view=view)
         try:
             view.message = await interaction.original_response()
         except Exception:
