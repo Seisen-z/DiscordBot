@@ -941,7 +941,21 @@ async def ai_help_list(interaction: discord.Interaction):
     embed.add_field(name="Status", value="✅ Enabled" if g_cfg["enabled"] else "❌ Disabled", inline=True)
     embed.add_field(name="Model", value=f"`{g_cfg['model'] or config['default_model']}`", inline=True)
     targets = g_cfg.get("targets", [])
-    target_lines = [("📁" if t["is_category"] else "💬") + f" **{t['name']}**" for t in targets]
+    target_lines = []
+    for t in targets:
+        if isinstance(t, dict):
+            icon = "📁" if t.get("is_category") else "💬"
+            name = t.get("name") or t.get("id") or "Unknown"
+            target_lines.append(f"{icon} **{name}**")
+        else:
+            raw = str(t)
+            if raw.startswith("category-"):
+                cid = raw[len("category-"):]
+                ch = interaction.guild.get_channel(int(cid)) if cid.isdigit() else None
+                target_lines.append(f"📁 **{ch.name if ch else raw}**")
+            else:
+                ch = interaction.guild.get_channel(int(raw)) if raw.isdigit() else None
+                target_lines.append(f"💬 **{ch.name if ch else f'<#{raw}>'}**")
     embed.add_field(name="Monitoring", value="\n".join(target_lines) or "No targets set", inline=False)
     instr = g_cfg.get("system_instructions") or "Default system instructions"
     if len(instr) > 1024:

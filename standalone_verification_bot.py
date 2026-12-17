@@ -30,7 +30,8 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("TOKEN") or ""
 BASE_DIR = Path(__file__).parent
-ONBOARDING_FILE = BASE_DIR / "database" / "onboarding_configs.json"
+ONBOARDING_FILE = BASE_DIR / "database" / "onboarding_config.json"
+LEGACY_ONBOARDING_FILE = BASE_DIR / "database" / "onboarding_configs.json"
 LOCAL_CONFIG_FILE = BASE_DIR / "verification_bot_config.json"
 
 
@@ -52,9 +53,10 @@ def get_guild_verification_config(guild_id: str | int) -> dict:
     }
 
     # Read from website dashboard database if present
-    if ONBOARDING_FILE.exists():
+    onboarding_source = ONBOARDING_FILE if ONBOARDING_FILE.exists() else LEGACY_ONBOARDING_FILE
+    if onboarding_source.exists():
         try:
-            with open(ONBOARDING_FILE, "r", encoding="utf-8") as f:
+            with open(onboarding_source, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 guild_cfg = data.get(gid, {})
                 if isinstance(guild_cfg, dict):
@@ -71,8 +73,8 @@ def get_guild_verification_config(guild_id: str | int) -> dict:
                 if isinstance(local_cfg, dict):
                     if local_cfg.get("verified_role_id"):
                         default_cfg["verified_role_id"] = local_cfg["verified_role_id"]
-                    if local_cfg.get("channel_id"):
-                        default_cfg["welcome_channel_id"] = local_cfg["channel_id"]
+                    if local_cfg.get("welcome_channel_id") and not default_cfg.get("welcome_channel_id"):
+                        default_cfg["welcome_channel_id"] = local_cfg["welcome_channel_id"]
         except Exception:
             pass
 
@@ -155,11 +157,13 @@ class VerificationBot(commands.Bot):
 
     async def on_ready(self):
         print(f"[VerificationBot] Logged in as {self.user} (ID: {self.user.id})")
-        try:
-            synced = await self.tree.sync()
-            print(f"[VerificationBot] Synced {len(synced)} slash commands.")
-        except Exception as e:
-            print(f"[VerificationBot] Command sync error: {e}")
+        if not getattr(self, "_commands_synced", False):
+            try:
+                synced = await self.tree.sync()
+                self._commands_synced = True
+                print(f"[VerificationBot] Synced {len(synced)} slash commands.")
+            except Exception as e:
+                print(f"[VerificationBot] Command sync error: {e}")
 
     async def on_member_join(self, member: discord.Member):
         if member.bot:
@@ -259,6 +263,7 @@ bot = VerificationBot()
 
 
 @bot.tree.command(name="setup-verify", description="Set up a persistent verification button in a channel")
+@app_commands.guild_only()
 @app_commands.describe(
     channel="Channel to post the verification panel",
     role="Role to grant when users verify",
@@ -275,6 +280,12 @@ async def setup_verify(
     description: Optional[str] = None,
     color_hex: Optional[str] = None
 ):
+    if role.is_default() or role.managed or role >= interaction.guild.me.top_role:
+        await interaction.response.send_message("❌ That role cannot be assigned by the verification bot.", ephemeral=True)
+        return
+    if interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
+        await interaction.response.send_message("❌ You cannot configure a role higher than or equal to your highest role.", ephemeral=True)
+        return
     await interaction.response.defer(ephemeral=True)
 
     save_local_config(interaction.guild.id, role.id, channel.id)
@@ -307,6 +318,7 @@ async def setup_verify(
 
 
 @bot.tree.command(name="verify", description="Manually verify a member")
+@app_commands.guild_only()
 @app_commands.describe(member="Member to verify")
 @app_commands.checks.has_permissions(manage_roles=True)
 async def verify_member(interaction: discord.Interaction, member: discord.Member):

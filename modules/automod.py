@@ -205,7 +205,9 @@ async def _ai_scan_url(url: str) -> bool:
 
 
 async def _image_sha256(attachment: discord.Attachment) -> tuple[Optional[str], bytes]:
-    """Download an image attachment once. Returns (sha256_hex, raw_bytes)."""
+    """Download an image attachment once (bounded to 8 MiB). Returns (sha256_hex, raw_bytes)."""
+    if getattr(attachment, "size", 0) and attachment.size > 8 * 1024 * 1024:
+        return None, b""
     try:
         data = await attachment.read()
         return hashlib.sha256(data).hexdigest(), data
@@ -464,8 +466,10 @@ def _register_listener(bot: commands.Bot) -> None:
                 # 2. AI-based check for novel scam domains not in the blocklist
                 if has_ai_key:
                     domain = _domain_of(url).lower()
+                    if any(domain == w or domain.endswith("." + w) for w in whitelist_domains):
+                        continue
                     # Skip trivially safe domains to save API calls
-                    safe_domains = {"discord.com", "discord.gg", "discord.gg", "youtube.com",
+                    safe_domains = {"discord.com", "discord.gg", "youtube.com",
                                     "youtu.be", "twitch.tv", "twitter.com", "x.com",
                                     "github.com", "reddit.com", "google.com", "tenor.com",
                                     "giphy.com", "imgur.com", "roblox.com", "steamcommunity.com"}

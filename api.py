@@ -182,21 +182,17 @@ app = FastAPI(title="Seisen Hub API")
 def _parse_cors_origins() -> List[str]:
     raw = os.getenv("CORS_ORIGINS", "").strip()
     if raw:
-        return [p.strip() for p in raw.split(",") if p.strip()]
+        return [p.strip().rstrip("/") for p in raw.split(",") if p.strip()]
     return [
         "http://localhost:3000",
         "http://localhost:5173",
-        "http://45.8.22.11:9460/",
+        "http://45.8.22.11:9460",
     ]
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_parse_cors_origins(),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Note: CORSMiddleware is registered at the end of this module (after
+# seisen_guild_path_auth) so Starlette's LIFO middleware stack wraps auth
+# rejections with CORS headers too.
 
 DISCORD_BOT_TOKEN = normalize_discord_token(os.getenv("DISCORD_TOKEN"))
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -1011,6 +1007,8 @@ class AnnouncementDraft(BaseModel):
     thumbnail_game_name: Optional[str] = None
     color: Optional[str] = None
     sort_order: Optional[int] = None
+    last_message_id: Optional[str] = None
+    last_posted_at: Optional[str] = None
 
     @field_validator("channel_id", "ping_role_id", mode="before")
     @classmethod
@@ -1125,7 +1123,7 @@ class OnboardingConfigGuild(BaseModel):
     welcome_messages: List[Dict[str, Any]] = []
     welcome_dynamic_images: List[Dict[str, Any]] = []
 
-    send_welcome_on_join: bool = False
+    send_welcome_on_join: bool = True
 
     join_guard_enabled: bool = False
     min_account_age_days: int = 0
@@ -1811,16 +1809,13 @@ class InternalRestockRequest(BaseModel):
 @app.post("/api/internal/restock")
 async def post_internal_restock(req: InternalRestockRequest):
     internal_secret = os.getenv("VERIFICATION_INTERNAL_SECRET")
-    if not internal_secret or req.secret != internal_secret:
+    if not internal_secret or not hmac.compare_digest(req.secret, internal_secret):
         raise HTTPException(status_code=401, detail="Unauthorized")
     
-    from modules.ipc import _bot, process_dashboard_trigger
-    guild_id = os.getenv("RESTOCK_GUILD_ID")
-    if not guild_id:
-        if _bot and _bot.guilds:
-            guild_id = str(_bot.guilds[0].id)
-        else:
-            raise HTTPException(status_code=503, detail="Bot is not ready yet or not in any guilds")
+    from modules.ipc import process_dashboard_trigger
+    guild_id = (os.getenv("RESTOCK_GUILD_ID") or "").strip()
+    if not guild_id or not guild_id.isdigit():
+        raise HTTPException(status_code=503, detail="RESTOCK_GUILD_ID is not configured")
     
     result, status_code = await process_dashboard_trigger("restock", guild_id, req.methodStocks)
     if status_code != 200:
@@ -2099,14 +2094,15 @@ async def debug_info():
     return {"token_loaded": bool(DISCORD_BOT_TOKEN)}
 
 @app.get("/api/debug_db")
-async def debug_db():
+async def debug_db(request: Request):
+    flag = os.getenv("ENABLE_DEBUG_API", "").strip().lower()
+    if flag not in {"1", "true", "yes"}:
+        raise HTTPException(status_code=404, detail="Not found")
+    await require_authenticated_discord_user(request)
     return {
         "json_storage_active": json_storage_active(),
-        "database_dir": os.path.abspath(os.path.join(os.path.dirname(__file__), "database")),
         "db_autoreplies_type": str(type(load_json("autoreplies", []))),
         "db_automod_type": str(type(load_json("automod_configs", {}))),
-        "db_automod_keys": list(load_json("automod_configs", {}).keys()),
-        "cwd": os.getcwd()
     }
 
 
@@ -2134,6 +2130,18 @@ async def update_autoreply(guild_id: str, rules: List[AutoReplyRule], request: R
         d = r.model_dump()
         if d.get("id") is None:
             d.pop("id", None)
+        target_ch = d.get("channel_id")
+        target_chs = d.get("channel_ids") or []
+        rule_channels = []
+        if target_ch is not None and str(target_ch).strip():
+            rule_channels.append(str(target_ch).strip())
+        if isinstance(target_chs, list):
+            for cid in target_chs:
+                if cid is not None and str(cid).strip():
+                    rule_channels.append(str(cid).strip())
+        for cid in rule_channels:
+            if cid not in channel_ids:
+                raise HTTPException(status_code=403, detail=f"Channel {cid} does not belong to this server.")
         new_rules.append(d)
     
     rest = [r for r in full if isinstance(r, dict) and not _autoreply_rule_in_guild(r, channel_ids)]
@@ -2161,12 +2169,13 @@ async def get_ai_help(request: Request):
     if not isinstance(data, dict):
         data = {}
     changed = _ai_help_normalize_storage_inplace(data)
-    guilds = data.get("guilds")
-    if isinstance(guilds, dict):
-        data["guilds"] = {k: v for k, v in guilds.items() if str(k) in allowed}
     if changed:
         save_json("ai_help_global", data)
-    return stringify_ids(data)
+    response_data = dict(data)
+    guilds = data.get("guilds")
+    if isinstance(guilds, dict):
+        response_data["guilds"] = {k: v for k, v in guilds.items() if str(k) in allowed}
+    return stringify_ids(response_data)
 
 
 @app.put("/api/ai_help")
@@ -2371,6 +2380,8 @@ async def update_announcements(guild_id: str, drafts: Dict[str, Any]):
             "thumbnail_game_name": candidate.get("thumbnail_game_name"),
             "color": (str(candidate.get("color")) if candidate.get("color") not in (None, "") else None),
             "sort_order": (int(candidate["sort_order"]) if isinstance(candidate.get("sort_order"), (int, float)) and not isinstance(candidate.get("sort_order"), bool) else None),
+            "last_message_id": (str(candidate.get("last_message_id")).strip() or None) if candidate.get("last_message_id") is not None else None,
+            "last_posted_at": (str(candidate.get("last_posted_at")).strip() or None) if candidate.get("last_posted_at") is not None else None,
         })
 
         normalized_drafts[draft_name] = validated.model_dump()
@@ -2384,6 +2395,10 @@ async def update_announcements(guild_id: str, drafts: Dict[str, Any]):
     for dname, norm in normalized_drafts.items():
         prev_draft = merged_guild.get(dname) if isinstance(merged_guild.get(dname), dict) else {}
         row = {**prev_draft, **norm}
+        # Preserve publish metadata if an edit payload didn't include it.
+        for pk in ("last_message_id", "last_posted_at"):
+            if not row.get(pk) and prev_draft.get(pk):
+                row[pk] = prev_draft.get(pk)
         for sk in ("channel_id", "ping_role_id"):
             if row.get(sk) == "" or (isinstance(row.get(sk), str) and not str(row.get(sk)).strip()):
                 row[sk] = None
@@ -2402,17 +2417,47 @@ async def upload_assets(request: Request, guild_id: str, file: UploadFile = File
     if guild_id not in manageable:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    content_type = file.content_type or "application/octet-stream"
-    suffix = Path(file.filename or "").suffix.lower().lstrip(".") or "png"
-    if len(suffix) > 8:
-        suffix = "png"
+    allowed_extensions = {"png", "jpg", "jpeg", "gif", "webp"}
+    suffix = Path(file.filename or "").suffix.lower().lstrip(".")
+    if suffix not in allowed_extensions:
+        raise HTTPException(status_code=400, detail="Only PNG, JPG, JPEG, GIF, and WEBP image uploads are allowed.")
+
+    max_upload_bytes = 10 * 1024 * 1024  # 10 MiB
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_upload_bytes:
+            raise HTTPException(status_code=413, detail="Uploaded image exceeds the 10 MB limit.")
+        chunks.append(chunk)
+    file_bytes = b"".join(chunks)
+
+    def _matches_image_magic(data: bytes) -> bool:
+        if len(data) < 12:
+            return False
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        if data.startswith(b"\xff\xd8\xff"):
+            return True
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return True
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return True
+        return False
+
+    if not _matches_image_magic(file_bytes):
+        raise HTTPException(status_code=400, detail="Uploaded file does not appear to be a valid image.")
+
+    content_type = mimetypes.guess_type(f"upload.{suffix}")[0] or "application/octet-stream"
     safe_name = f"{uuid.uuid4().hex[:12]}.{suffix}"
     asset_dir = _LOCAL_ASSET_ROOT / guild_id
     asset_dir.mkdir(parents=True, exist_ok=True)
     asset_path = asset_dir / safe_name
 
     try:
-        file_bytes = await file.read()
         asset_path.write_bytes(file_bytes)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save uploaded image: {exc}") from exc
@@ -2456,7 +2501,12 @@ async def get_uploaded_asset(guild_id: str, filename: str):
         raise HTTPException(status_code=404, detail="Asset not found")
 
     media_type = mimetypes.guess_type(asset_path.name)[0] or "application/octet-stream"
-    return FileResponse(str(asset_path), media_type=media_type, filename=asset_path.name)
+    return FileResponse(
+        str(asset_path),
+        media_type=media_type,
+        filename=asset_path.name,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 @app.post("/api/guilds/{guild_id}/announcements/{old_name:path}/rename")
 @app.post("/api/bot/guilds/{guild_id}/announcements/{old_name:path}/rename")
@@ -3330,6 +3380,8 @@ async def update_onboarding(guild_id: str, request: Request, payload: Dict[str, 
 async def get_roblox_info(request: Request, universe_id: str):
     """Proxy to fetch Roblox game info and thumbnail to bypass CORS for the dashboard."""
     await require_authenticated_discord_user(request)
+    if not universe_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid universe_id")
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=20),
         connector=aiohttp.TCPConnector(ssl=_SOCIAL_SSL_CTX),
@@ -3365,6 +3417,8 @@ async def get_roblox_info(request: Request, universe_id: str):
 async def get_roblox_item_info(request: Request, item_id: str):
     """Proxy one catalog asset's details and thumbnail (used for the dashboard's sample preview)."""
     await require_authenticated_discord_user(request)
+    if not item_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid item_id")
     # Shared with the bot so a host blocked by Roblox falls back the same way.
     from modules.roblox_store_monitor import ASSET_TYPE_NAMES, StoreFetchError, roblox_get_json
 
@@ -3405,6 +3459,8 @@ async def get_roblox_item_info(request: Request, item_id: str):
 async def get_roblox_group_info(request: Request, group_id: str):
     """Proxy for group details, icon and newest store item (bypasses CORS for the dashboard)."""
     await require_authenticated_discord_user(request)
+    if not group_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid group_id")
     # Shared with the bot so a host blocked by Roblox falls back the same way;
     # without this the dashboard reports "no store items found" on a blocked host
     # while the bot, which does fall back, posts those same items fine.
@@ -4047,10 +4103,16 @@ async def import_select_menu_role(request: Request, guild_id: str, message_link:
     if link_guild_id != str(guild_id):
         raise HTTPException(status_code=400, detail="Message link belongs to a different server.")
 
+    # Verify the target channel actually belongs to this guild (prevents cross-guild IDOR).
+    guild_channels = await _ensure_discord_guild_channels(guild_id)
+    guild_channel_ids = {str(ch.get("id")) for ch in (guild_channels or []) if isinstance(ch, dict) and ch.get("id")}
+    if channel_id not in guild_channel_ids:
+        raise HTTPException(status_code=403, detail="Channel does not belong to this server.")
+
     # Check local select_menu_roles storage first (fast path)
     from modules.select_menu_roles import load_select_menu_roles
     stored = load_select_menu_roles()
-    if message_id in stored:
+    if message_id in stored and str((stored[message_id] or {}).get("guild_id") or "") == str(guild_id):
         entry = stored[message_id]
         msg_data = entry.get("message_data", {})
         embeds = msg_data.get("embeds", [{}])
@@ -4879,6 +4941,15 @@ async def seisen_guild_path_auth(request: Request, call_next):
     except HTTPException as exc:
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     return await call_next(request)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 if __name__ == "__main__":

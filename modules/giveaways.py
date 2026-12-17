@@ -1054,89 +1054,89 @@ async def giveaway_claim_check():
             for message_id, giveaway in list(guild_entries.items()):
                 if not isinstance(giveaway, dict):
                     continue
-            
-            tracking = giveaway.get("key_claim_tracking", {})
-            if not tracking:
-                continue
-            
-            for channel_id_str, claim_data in list(tracking.items()):
-                if claim_data.get("claim_status") != "pending":
+
+                tracking = giveaway.get("key_claim_tracking", {})
+                if not tracking:
                     continue
-                
-                claim_deadline = _giveaway_parse_time(claim_data.get("claim_deadline_at"))
-                if claim_deadline is None:
-                    continue
-                
-                channel_id = _giveaway_to_int(channel_id_str)
-                if not channel_id:
-                    continue
-                
-                # Check if deadline has passed (key should be voided)
-                if now_utc >= claim_deadline:
-                    channel = guild.get_channel(channel_id)
-                    if channel:
-                        try:
-                            # Send final warning message
-                            await channel.send(
-                                embed=discord.Embed(
-                                    title="⏰ Time Expired",
-                                    description=(
-                                        "The 10-minute claim deadline has passed.\n"
-                                        "This key has been voided and this channel will be closed in 10 seconds."
-                                    ),
-                                    color=discord.Color.red(),
+
+                for channel_id_str, claim_data in list(tracking.items()):
+                    if claim_data.get("claim_status") != "pending":
+                        continue
+
+                    claim_deadline = _giveaway_parse_time(claim_data.get("claim_deadline_at"))
+                    if claim_deadline is None:
+                        continue
+
+                    channel_id = _giveaway_to_int(channel_id_str)
+                    if not channel_id:
+                        continue
+
+                    # Check if deadline has passed (key should be voided)
+                    if now_utc >= claim_deadline:
+                        channel = guild.get_channel(channel_id)
+                        if channel:
+                            try:
+                                # Send final warning message
+                                await channel.send(
+                                    embed=discord.Embed(
+                                        title="⏰ Time Expired",
+                                        description=(
+                                            "The 10-minute claim deadline has passed.\n"
+                                            "This key has been voided and this channel will be closed in 10 seconds."
+                                        ),
+                                        color=discord.Color.red(),
+                                    )
                                 )
+                                await asyncio.sleep(10)
+                                await channel.delete(reason="Giveaway key claim deadline expired")
+                                print(f"[Giveaway] Voided unclaimed key and closed channel {channel_id}")
+                            except Exception as e:
+                                print(f"[Giveaway] Failed to close expired claim channel {channel_id}: {e}")
+
+                        # Update status
+                        claim_data["claim_status"] = "voided"
+                        claim_data["voided_at"] = now_utc.isoformat()
+                        modified = True
+
+                        # Log to giveaway log channel
+                        log_channel = await _resolve_giveaway_log_channel(guild, giveaway)
+                        if log_channel:
+                            user_id = claim_data.get("user_id")
+                            tier = claim_data.get("tier", "unknown")
+                            await _send_giveaway_key_log(
+                                log_channel, giveaway,
+                                winner_user_id=user_id,
+                                tier=tier,
+                                status_label="Voided (Unclaimed)",
+                                detail=f"Winner did not claim key within 10 minutes. Channel closed."
                             )
-                            await asyncio.sleep(10)
-                            await channel.delete(reason="Giveaway key claim deadline expired")
-                            print(f"[Giveaway] Voided unclaimed key and closed channel {channel_id}")
-                        except Exception as e:
-                            print(f"[Giveaway] Failed to close expired claim channel {channel_id}: {e}")
-                    
-                    # Update statusA
-                    claim_data["claim_status"] = "voided"
-                    claim_data["voided_at"] = now_utc.isoformat()
-                    modified = True
-                    
-                    # Log to giveaway log channel
-                    log_channel = await _resolve_giveaway_log_channel(guild, giveaway)
-                    if log_channel:
-                        user_id = claim_data.get("user_id")
-                        tier = claim_data.get("tier", "unknown")
-                        await _send_giveaway_key_log(
-                            log_channel, giveaway,
-                            winner_user_id=user_id,
-                            tier=tier,
-                            status_label="Voided (Unclaimed)",
-                            detail=f"Winner did not claim key within 10 minutes. Channel closed."
-                        )
-                    continue
-                
-                # Check if 5-minute reminder should be sent
-                time_remaining = claim_deadline - now_utc
-                if time_remaining <= timedelta(minutes=5) and not claim_data.get("reminder_sent"):
-                    channel = guild.get_channel(channel_id)
-                    if channel:
-                        user_id = claim_data.get("user_id")
-                        try:
-                            await channel.send(
-                                content=f"<@{user_id}>",
-                                embed=discord.Embed(
-                                    title="⏰ Reminder: 5 Minutes Left!",
-                                    description=(
-                                        f"You have **5 minutes** remaining to claim your key!\n\n"
-                                        f"Please click the **\"✅ I have saved my key\"** button above to confirm.\n\n"
-                                        f"If you don't claim within 5 minutes, this key will be voided and the channel will close."
+                        continue
+
+                    # Check if 5-minute reminder should be sent
+                    time_remaining = claim_deadline - now_utc
+                    if time_remaining <= timedelta(minutes=5) and not claim_data.get("reminder_sent"):
+                        channel = guild.get_channel(channel_id)
+                        if channel:
+                            user_id = claim_data.get("user_id")
+                            try:
+                                await channel.send(
+                                    content=f"<@{user_id}>",
+                                    embed=discord.Embed(
+                                        title="⏰ Reminder: 5 Minutes Left!",
+                                        description=(
+                                            f"You have **5 minutes** remaining to claim your key!\n\n"
+                                            f"Please click the **\"✅ I have saved my key\"** button above to confirm.\n\n"
+                                            f"If you don't claim within 5 minutes, this key will be voided and the channel will close."
+                                        ),
+                                        color=discord.Color.orange(),
                                     ),
-                                    color=discord.Color.orange(),
-                                ),
-                                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
-                            )
-                            claim_data["reminder_sent"] = True
-                            modified = True
-                            print(f"[Giveaway] Sent 5-minute reminder for channel {channel_id}")
-                        except Exception as e:
-                            print(f"[Giveaway] Failed to send reminder for channel {channel_id}: {e}")
+                                    allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
+                                )
+                                claim_data["reminder_sent"] = True
+                                modified = True
+                                print(f"[Giveaway] Sent 5-minute reminder for channel {channel_id}")
+                            except Exception as e:
+                                print(f"[Giveaway] Failed to send reminder for channel {channel_id}: {e}")
         
         if modified:
             await asyncio.to_thread(save_json, GIVEAWAYS_FILE, giveaways)
@@ -1209,6 +1209,36 @@ async def giveaway_create(
     if jump_url:
         response += f"\n[Jump to giveaway]({jump_url})"
     await interaction.followup.send(response, ephemeral=True)
+
+
+@giveaway_group.command(name="testkey", description="Create a test giveaway key and show what the provider made (admin only)")
+@app_commands.describe(key_tier="Which giveaway key tier to test")
+@app_commands.choices(key_tier=[
+    app_commands.Choice(name="Weekly key", value="weekly"),
+    app_commands.Choice(name="Monthly key", value="monthly"),
+    app_commands.Choice(name="Lifetime key", value="lifetime"),
+])
+@app_commands.checks.has_permissions(administrator=True)
+async def giveaway_testkey(interaction: discord.Interaction, key_tier: app_commands.Choice[str]):
+    await interaction.response.defer(ephemeral=True)
+    key, error = await _request_giveaway_key_from_webhook(key_tier.value)
+    if not key:
+        await interaction.followup.send(f"❌ Key creation failed: `{error or 'unknown'}`", ephemeral=True)
+        return
+    from modules.junkie_keys import get_key, key_expiry
+    record, err = await get_key(key)
+    if record is None:
+        await interaction.followup.send(
+            f"⚠️ Key created but could not be read back (`{err}`).\n```{key}```", ephemeral=True)
+        return
+    expires, label = key_expiry(record)
+    when = discord.utils.format_dt(expires, "R") if expires else label
+    kind = "Premium" if record.get("is_premium") else "Regular (free)"
+    await interaction.followup.send(
+        f"✅ Test **{key_tier.name}** created.\n"
+        f"Type: **{kind}**\nExpiry: **{when}**\n```{key}```\n"
+        "This is a real key. Invalidate it in the Junkie dashboard if you don't need it.",
+        ephemeral=True)
 
 
 @giveaway_group.command(name="end", description="End an active giveaway now")

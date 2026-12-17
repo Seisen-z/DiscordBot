@@ -309,11 +309,8 @@ async def on_ready():
                 print(f"Failed to register persistent view for message {message_id}: {e}")
         select_menu_views_registered = True
 
-    # Register persistent ticket/key-panel button views
+    # Register persistent key-panel button view (ticket & boost views are registered in their module register())
     if not persistent_views_registered:
-        bot.add_view(tickets.CreateTicketView())
-        bot.add_view(tickets.CloseTicketView())
-        bot.add_view(boost.CloseTicketView())  # boost ticket Close button must survive restarts
         bot.add_view(key_panel.KeyPanelButtonView())
         persistent_views_registered = True
 

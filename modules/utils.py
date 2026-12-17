@@ -445,16 +445,29 @@ def _safe_int(value, fallback: int, minimum: int, maximum: int) -> int:
 
 # ── Color helpers ─────────────────────────────────────────────────────────────
 
-def parse_embed_color(raw: str | int | None, default_color: int = 0x5865F2) -> discord.Color:
-    """Parse a hex-string or int into a ``discord.Color``."""
+def parse_embed_color(raw: str | int | None, default_color: int | str = 0x5865F2, *, default_hex: str | None = None) -> discord.Color:
+    """Parse a hex-string ('#RRGGBB', 'RRGGBB') or int into a ``discord.Color``."""
     try:
-        if isinstance(raw, str) and raw.strip().startswith("#"):
-            return discord.Color(int(raw.strip().lstrip("#"), 16))
-        if raw not in (None, ""):
-            return discord.Color(int(raw))
+        if isinstance(raw, bool):
+            raise ValueError
+        if isinstance(raw, int):
+            return discord.Color(raw & 0xFFFFFF)
+        text = str(raw or "").strip()
+        if text:
+            if text.startswith("#"):
+                return discord.Color(int(text[1:], 16) & 0xFFFFFF)
+            if text.isdigit():
+                return discord.Color(int(text) & 0xFFFFFF)
+            return discord.Color(int(text, 16) & 0xFFFFFF)
     except Exception:
         pass
-    return discord.Color(default_color)
+    fallback = default_hex if default_hex is not None else default_color
+    if isinstance(fallback, int):
+        return discord.Color(fallback & 0xFFFFFF)
+    try:
+        return discord.Color(int(str(fallback).strip().lstrip("#"), 16) & 0xFFFFFF)
+    except Exception:
+        return discord.Color(0x5865F2)
 
 
 def parse_hex_color(value: str) -> int:
@@ -573,23 +586,3 @@ def record_audit_log(
     data[gid_str] = guild_logs[:300]
     save_json("audit_logs", data)
     return log_entry
-
-
-def parse_embed_color(value, default_hex: str = "#5865F2"):
-    """Turn a dashboard colour ('#RRGGBB', 'RRGGBB' or a decimal int) into a discord.Color."""
-    import discord
-    try:
-        if isinstance(value, bool):
-            raise ValueError
-        if isinstance(value, int):
-            return discord.Color(value & 0xFFFFFF)
-        text = str(value or "").strip()
-        if text:
-            if text.startswith("#"):
-                return discord.Color(int(text[1:], 16))
-            if text.isdigit():
-                return discord.Color(int(text) & 0xFFFFFF)
-            return discord.Color(int(text, 16))
-    except Exception:
-        pass
-    return discord.Color(int(default_hex.lstrip("#"), 16))

@@ -458,9 +458,13 @@ class ClaimView(discord.ui.View):
                     f"⚠️ Couldn't apply it right now ({detail}). Your prize is still saved, pick again.",
                     ephemeral=True)
                 return
+            # Re-load latest state so concurrent spins/claims by other users are not overwritten.
+            state = _load_state()
+            st = _user_state(state, self.guild_id, self.owner.id)
+            won_kind = st.get("pending_kind") or "777"
             st["pending_prize"] = 0
             st["keys_won"] = int(st.get("keys_won", 0)) + 1
-            if st.get("pending_kind") != "key":  # only 777 wins count toward the weekly cap
+            if won_kind != "key":  # only 777 wins count toward the weekly cap
                 st.setdefault("key_times", []).append(_now().isoformat())
             st["pending_kind"] = ""
             if choice == "new":
@@ -491,7 +495,8 @@ class ClaimView(discord.ui.View):
         ch = interaction.guild.get_channel(int(ch_id)) if (ch_id and interaction.guild) else None
         if ch:
             try:
-                await ch.send(f"🎰 {self.owner.mention} hit **777** and claimed **+{days} days** "
+                win_label = "🔑🔑🔑" if won_kind == "key" else "777"
+                await ch.send(f"🎰 {self.owner.mention} hit **{win_label}** and claimed **+{days} days** "
                               f"({'a new key' if choice == 'new' else 'a key extension'})!")
             except Exception:
                 pass

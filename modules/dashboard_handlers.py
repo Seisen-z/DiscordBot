@@ -520,7 +520,34 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
                     except Exception as _exc:
                         print(f"[Announcement→Website] Failed to push: {_exc}")
 
-            return {"status": "success", "action": action, "channel_id": str(channel_id), "message_id": str(sent_msg.id), "website_posted": website_posted}
+            now_iso = datetime.now(timezone.utc).isoformat()
+            draft_key = str(data.get("name") or "").strip()
+            if draft_key:
+                try:
+                    all_drafts = load_json("announcement_drafts", {})
+                    if not isinstance(all_drafts, dict):
+                        all_drafts = {}
+                    guild_drafts = all_drafts.get(str(guild.id))
+                    if isinstance(guild_drafts, dict) and isinstance(guild_drafts.get(draft_key), dict):
+                        target_draft = guild_drafts[draft_key]
+                        if isinstance(target_draft.get("content"), dict):
+                            target_draft["content"]["last_message_id"] = str(sent_msg.id)
+                            target_draft["content"]["last_posted_at"] = now_iso
+                        else:
+                            target_draft["last_message_id"] = str(sent_msg.id)
+                            target_draft["last_posted_at"] = now_iso
+                        save_json("announcement_drafts", all_drafts)
+                except Exception as persist_err:
+                    print(f"[Announcement] Failed to persist publish metadata for '{draft_key}': {persist_err}")
+
+            return {
+                "status": "success",
+                "action": action,
+                "channel_id": str(channel_id),
+                "message_id": str(sent_msg.id),
+                "last_posted_at": now_iso,
+                "website_posted": website_posted,
+            }
 
         elif action == "site_update":
             import os, aiohttp as _aiohttp
@@ -1890,6 +1917,8 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
             role = guild.get_role(int(role_id))
             if not role:
                 return {"status": "error", "action": action, "http_status": 404, "message": "Role not found."}
+            if role.is_default() or role.managed or role.permissions.administrator or role >= guild.me.top_role:
+                return {"status": "error", "action": action, "http_status": 403, "message": f"Role '{role.name}' cannot be assigned via application panels."}
 
             try:
                 await member.add_roles(role, reason="Application accepted")
@@ -1935,7 +1964,7 @@ async def on_dashboard_trigger(action: str, guild: discord.Guild, payload: dict)
             assigned_roles = []
             for rid in role_ids:
                 role = guild.get_role(int(rid))
-                if role:
+                if role and not role.is_default() and not role.managed and not role.permissions.administrator and role < guild.me.top_role:
                     try:
                         await member.add_roles(role, reason="Staff application accepted")
                         assigned_roles.append(role.name)

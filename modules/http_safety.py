@@ -56,16 +56,20 @@ class BoundedResponse:
         self._response = response
         self.status = response.status
 
-    async def text(self):
+    async def read(self, max_bytes: int = MAX_BODY_BYTES) -> bytes:
         chunks = []
         size = 0
         async for chunk in self._response.content.iter_chunked(65536):
             size += len(chunk)
-            if size > MAX_BODY_BYTES:
-                raise ValueError('Social response exceeds 2 MiB')
+            if size > max_bytes:
+                raise ValueError(f'Response exceeds {max_bytes} bytes')
             chunks.append(chunk)
+        return b''.join(chunks)
+
+    async def text(self):
+        data = await self.read(MAX_BODY_BYTES)
         encoding = self._response.charset or 'utf-8'
-        return b''.join(chunks).decode(encoding, errors='replace')
+        return data.decode(encoding, errors='replace')
 
     async def json(self, **_kwargs):
         return json.loads(await self.text())

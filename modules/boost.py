@@ -126,7 +126,7 @@ async def _request_boost_key(days: int) -> str | None:
         _set_key_error("JUNKIE_API_KEY and numeric JUNKIE_PROVIDER_ID must be set in .env")
         return None
     payload = {"provider_id": int(provider_id), "is_premium": True,
-               "validity_minutes": days * 1440, "expiry_on_first_use": False}
+               "validity_minutes": days * 1440}
     if service_id.isdecimal():
         payload["service_id"] = int(service_id)
     try:
@@ -184,21 +184,29 @@ def _record_key_claim(guild_id: int, user_id: int, key: str, boost_event=None, b
     claim["initial_event_id"] = event_id
     claim["boost_events"][event_id] = {
         "units": units, "extra_units": units, "kind": "initial",
-        "days_per_boost": days_per_boost, "status": "pending",
+        "days_per_boost": days_per_boost, "status": "applied",
+        "initial_days": _initial_days(units),
     }
+    # The key was created with its duration (validity_minutes), so no confirmation step:
+    # the initial reward is deliverable immediately.
+    claim["credited_units"] = units
     if not boost_event:
         claim["notification_cutoff"] = claim["claimed_at"]
     save_boost_config(cfg)
 
 
-DEFAULT_DAYS_PER_BOOST = 15
+FIRST_BOOST_DAYS = 10          # key length for the first boost
+DEFAULT_DAYS_PER_BOOST = 10    # days added by each additional boost
 
 
 def _days_per_boost(gcfg: dict) -> int:
-    days = gcfg.get("days_per_boost", DEFAULT_DAYS_PER_BOOST)
-    if type(days) is not int or not 1 <= days <= 365:
-        raise ValueError("Days per boost must be an integer from 1 to 365")
-    return days
+    # Fixed schedule: the per-guild days_per_boost setting is intentionally ignored.
+    return DEFAULT_DAYS_PER_BOOST
+
+
+def _initial_days(units: int) -> int:
+    """Every boost is 10 days; simultaneous boosts in the same claim stack."""
+    return FIRST_BOOST_DAYS + DEFAULT_DAYS_PER_BOOST * max(units - 1, 0)
 
 
 def _initial_duration_target(record: dict, days: int) -> dict:
@@ -289,7 +297,7 @@ async def _apply_boost_credits(guild_id: int, user_id: str):
             error = "invalidated_key_manual_review"
         if not error:
             try:
-                target = target or (_initial_duration_target(record, days * event["extra_units"]) if initial
+                target = target or (_initial_duration_target(record, event.get("initial_days") or _initial_days(event["extra_units"])) if initial
                                     else _extension_target(record, event["extra_units"], days))
                 # A first-use key may be redeemed between preparation and retry.
                 # Convert the saved total validity into an absolute expiry, not another duration increment.
@@ -620,7 +628,7 @@ async def _deliver_boost_reward(guild: discord.Guild, member: discord.Member, is
         return None
 
     days = _days_per_boost(gcfg)
-    generated_key = await _request_boost_key_with_retry(days)
+    generated_key = await _request_boost_key_with_retry(_initial_days(boost_event[1] if boost_event else 1))
 
     if not generated_key:
         print(f"[Boost] No key generated for member {member.id}; Junkie API failed.")
@@ -699,7 +707,8 @@ async def _send_boost_reward(guild: discord.Guild, member: discord.Member, gener
             await _dm_fallback("log channel not found")
             return generated_key if delivered else None
 
-    allowed_roles = [int(r) for r in guild_cfg.get("roles", [])]
+    # Skip stale/deleted role IDs so they don't render as @unknown-role.
+    allowed_roles = [int(r) for r in guild_cfg.get("roles", []) if guild.get_role(int(r))]
     category_id = int(guild_cfg["category_id"]) if guild_cfg.get("category_id") else None
 
     view = CloseTicketView()
@@ -938,9 +947,16 @@ async def boost_config_show(interaction: discord.Interaction):
 async def boost_close(interaction: discord.Interaction):
     """Fallback for closing a boost ticket if its Close Ticket button is unresponsive
     (e.g. a message posted before the bot's persistent view registration was live)."""
-    await interaction.response.send_message("🔒 Closing ticket in 3 seconds...")
     cfg = load_boost_config()
     guild_id = str(interaction.guild_id)
+    gcfg = cfg.get(guild_id, {})
+    open_tickets = gcfg.get("open_boost_tickets", {})
+    if str(interaction.channel_id) not in open_tickets:
+        await interaction.response.send_message("❌ This channel is not an active boost ticket.", ephemeral=True)
+        return
+    await interaction.response.send_message("🔒 Closing ticket in 3 seconds...")
+    await asyncio.sleep(3)
+    cfg = load_boost_config()
     gcfg = cfg.get(guild_id, {})
     open_tickets = gcfg.get("open_boost_tickets", {})
     if str(interaction.channel_id) in open_tickets:
@@ -948,7 +964,6 @@ async def boost_close(interaction: discord.Interaction):
         gcfg["open_boost_tickets"] = open_tickets
         cfg[guild_id] = gcfg
         save_boost_config(cfg)
-    await asyncio.sleep(3)
     await interaction.channel.delete(reason=f"Boost ticket closed by {interaction.user}")
 
 

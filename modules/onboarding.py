@@ -6,12 +6,14 @@ Onboarding system extracted.
 from __future__ import annotations
 import io
 import os, json, re, random
+import asyncio
 import ssl
 from datetime import datetime, timezone, timedelta
 
 import aiohttp
 import certifi
 import discord
+from modules.http_safety import safe_public_get
 try:
     from PIL import Image, ImageFont, ImageDraw, ImageOps
 except ImportError:
@@ -44,7 +46,7 @@ def default_onboarding_config() -> dict:
         "welcome_message_groups": [],
         "welcome_messages": [],
         "welcome_dynamic_images": [],
-        "send_welcome_on_join": False,
+        "send_welcome_on_join": True,
         "join_guard_enabled": False,
         "min_account_age_days": 0,
         "block_default_avatar": False,
@@ -717,16 +719,17 @@ def _apply_image_opacity(image_obj, opacity: int):
 
 
 async def _fetch_image_bytes(url: str) -> bytes | None:
-    if not str(url or "").startswith("http"):
+    if not str(url or "").startswith(("http://", "https://")):
         return None
 
+    max_image_bytes = 10 * 1024 * 1024
     try:
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, ssl=_SSL_CTX) as resp:
+            async with safe_public_get(session, url, timeout=timeout, ssl=_SSL_CTX) as resp:
                 if resp.status != 200:
                     return None
-                data = await resp.read()
+                data = await resp.read(max_bytes=max_image_bytes)
                 return data if data else None
     except Exception:
         return None
@@ -747,9 +750,11 @@ async def render_welcome_dynamic_image_bytes(
             _DYNAMIC_IMAGE_RUNTIME_WARNING_EMITTED = True
         return None
 
-    width = _safe_int(dynamic_cfg.get("width"), 500, 128, 4000)
-    height = _safe_int(dynamic_cfg.get("height"), 350, 128, 4000)
-    quality_scale = _safe_int(dynamic_cfg.get("render_quality_scale"), 2, 1, 4)
+    width = _safe_int(dynamic_cfg.get("width"), 500, 128, 2048)
+    height = _safe_int(dynamic_cfg.get("height"), 350, 128, 2048)
+    quality_scale = _safe_int(dynamic_cfg.get("render_quality_scale"), 2, 1, 2)
+    while quality_scale > 1 and (width * quality_scale > 2048 or height * quality_scale > 2048):
+        quality_scale -= 1
 
     render_width = width * quality_scale
     render_height = height * quality_scale
@@ -832,10 +837,13 @@ async def render_welcome_dynamic_image_bytes(
 
                 if layer.get("font_style") == "italic":
                     font_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "fonts", "Lato-BoldItalic.ttf" if is_bold else "Lato-Italic.ttf")
-                    font = ImageFont.truetype(font_path, font_size)
-                    while font_size > 8 * quality_scale and _measure_text(draw, text, font)[0] > layer_width:
-                        font_size -= quality_scale
+                    try:
                         font = ImageFont.truetype(font_path, font_size)
+                        while font_size > 8 * quality_scale and _measure_text(draw, text, font)[0] > layer_width:
+                            font_size -= quality_scale
+                            font = ImageFont.truetype(font_path, font_size)
+                    except Exception:
+                        font = _load_dynamic_font(font_size, bold=is_bold)
                 else:
                     font = _load_dynamic_font(font_size, bold=is_bold)
                 spacing = max(2, int(font_size * 0.16))
@@ -1217,49 +1225,54 @@ async def send_onboarding_welcome(member: discord.Member, cfg: dict):
 
         channel_id = _as_int(group.get("channel_id")) or default_channel_id
         if not channel_id:
+            print(f"[Onboarding] Skipping welcome group '{group_id}' in guild {member.guild.id}: no welcome channel configured.")
             continue
 
         channel = await resolve_sendable_guild_channel(member.guild, channel_id)
         if channel is None:
+            print(f"[Onboarding] Skipping welcome group '{group_id}' in guild {member.guild.id}: channel {channel_id} not found or not sendable.")
             continue
 
         content = render_onboarding_text(str(selected.get("content") or cfg.get("welcome_content") or ""), member.guild, member).strip()
         delivery_mode = resolve_welcome_message_mode(selected)
-        if message_uses_dynamic_attachment(selected):
-            image_file = await resolve_welcome_dynamic_attachment_file(
-                selected,
-                dynamic_images,
-                member.guild,
-                member,
-                filename_prefix=f"welcome-{member.id}",
-            )
-            payload_content = content or None
+        try:
+            if message_uses_dynamic_attachment(selected):
+                image_file = await resolve_welcome_dynamic_attachment_file(
+                    selected,
+                    dynamic_images,
+                    member.guild,
+                    member,
+                    filename_prefix=f"welcome-{member.id}",
+                )
+                payload_content = content or None
 
-            if image_file is None:
-                dynamic_image_id = str(selected.get("dynamic_image_id") or "")
-                print(f"[Onboarding] Dynamic image render returned no attachment ({dynamic_image_id}) for member {member.id}.")
-                if payload_content is None:
+                if image_file is None:
+                    dynamic_image_id = str(selected.get("dynamic_image_id") or "")
+                    print(f"[Onboarding] Dynamic image render returned no attachment ({dynamic_image_id}) for member {member.id}.")
+                    if payload_content is None:
+                        continue
+                    await channel.send(content=payload_content)
+                else:
+                    await channel.send(content=payload_content, file=image_file)
+            elif delivery_mode == "normal":
+                image_url = resolve_welcome_dynamic_image_url(selected, dynamic_images, member.guild, member)
+                payload_lines = []
+                if content:
+                    payload_lines.append(content)
+                if image_url:
+                    payload_lines.append(image_url)
+
+                payload_content = "\n".join(payload_lines).strip()
+                if not payload_content:
                     continue
+
                 await channel.send(content=payload_content)
             else:
-                await channel.send(content=payload_content, file=image_file)
-        elif delivery_mode == "normal":
-            image_url = resolve_welcome_dynamic_image_url(selected, dynamic_images, member.guild, member)
-            payload_lines = []
-            if content:
-                payload_lines.append(content)
-            if image_url:
-                payload_lines.append(image_url)
-
-            payload_content = "\n".join(payload_lines).strip()
-            if not payload_content:
-                continue
-
-            await channel.send(content=payload_content)
-        else:
-            embed = build_welcome_embed_from_message(selected, cfg, member.guild, member, dynamic_images)
-            await channel.send(content=content or None, embed=embed)
-        delivered_count += 1
+                embed = build_welcome_embed_from_message(selected, cfg, member.guild, member, dynamic_images)
+                await channel.send(content=content or None, embed=embed)
+            delivered_count += 1
+        except Exception as send_err:
+            print(f"[Onboarding] Failed to send welcome message for group '{group_id}' in guild {member.guild.id} (channel {channel_id}): {send_err}")
 
     if delivered_count > 0:
         return
@@ -1374,7 +1387,7 @@ async def handle_new_member_onboarding(member: discord.Member):
     except Exception as e:
         print(f"[Onboarding] Auto role assignment failed: {e}")
 
-    if cfg.get("send_welcome_on_join", False):
+    if cfg.get("welcome_enabled", True):
         try:
             await send_onboarding_welcome(member, cfg)
         except Exception as e:

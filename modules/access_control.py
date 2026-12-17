@@ -131,7 +131,8 @@ async def access_role(interaction: discord.Interaction, command: str, role: disc
     guild_data = _migrate_to_nested_schema(access, guild_id_str)
     cmd_access = guild_data["commands"]
     role_ids = cmd_access.setdefault(command_name, [])
-    if role.id in role_ids:
+    normalized_role_ids = {str(r) for r in role_ids}
+    if str(role.id) in normalized_role_ids:
         await interaction.response.send_message(
             f"ℹ️ {role.mention} is already allowed to use `/{command_name}`.", ephemeral=True
         )
@@ -160,12 +161,13 @@ async def access_remove(interaction: discord.Interaction, command: str, role: di
     cmd_access = guild_data["commands"]
 
     role_ids = cmd_access.get(command_name, [])
-    if role.id not in role_ids:
+    new_role_ids = [r for r in role_ids if str(r) != str(role.id)]
+    if len(new_role_ids) == len(role_ids):
         await interaction.response.send_message(
             f"ℹ️ {role.mention} is not currently allowed to use `/{command_name}`.", ephemeral=True
         )
         return
-    role_ids.remove(role.id)
+    cmd_access[command_name] = new_role_ids
     save_command_access(access)
     await interaction.response.send_message(f"✅ Removed {role.mention} from `/{command_name}` access.", ephemeral=True)
 
@@ -186,7 +188,9 @@ async def access_lock(interaction: discord.Interaction, command: str):
     access = load_command_access()
     guild_id = str(interaction.guild.id)
     guild_access = access.get(guild_id, {})
-    cmd_access = guild_access.get("commands", guild_access) if isinstance(guild_access, dict) else {}
+    if not isinstance(guild_access, dict):
+        guild_access = {}
+    cmd_access = guild_access.get("commands", guild_access) if isinstance(guild_access.get("commands"), dict) else guild_access
     cmd_access.pop(command_name, None)
     if "commands" in guild_access and not cmd_access:
         guild_access.pop("commands", None)
@@ -213,7 +217,9 @@ async def access_list(interaction: discord.Interaction, command: str = None):
         return
     access_all = load_command_access()
     guild_data = access_all.get(str(interaction.guild.id), {})
-    access = guild_data.get("commands", guild_data)
+    if not isinstance(guild_data, dict):
+        guild_data = {}
+    access = guild_data.get("commands", guild_data) if isinstance(guild_data.get("commands"), dict) else guild_data
     commands_to_show = [command_name] if command_name else sorted(OWNER_LOCKED_COMMANDS)
     lines = []
     for cmd in commands_to_show:
@@ -223,7 +229,10 @@ async def access_list(interaction: discord.Interaction, command: str = None):
             continue
         mentions = []
         for rid in role_ids:
-            role_obj = interaction.guild.get_role(rid)
+            try:
+                role_obj = interaction.guild.get_role(int(rid))
+            except (TypeError, ValueError):
+                role_obj = None
             mentions.append(role_obj.mention if role_obj else f"(deleted role: {rid})")
         lines.append(f"• `/{cmd}` → {', '.join(mentions)}")
     embed = discord.Embed(
@@ -238,12 +247,23 @@ async def access_list(interaction: discord.Interaction, command: str = None):
 
 # ── /role commands ────────────────────────────────────────────────────────────
 
+def _validate_role_assignment(interaction: discord.Interaction, role: discord.Role) -> str | None:
+    if role.is_default() or role.managed:
+        return "❌ That role cannot be manually assigned or removed."
+    if role >= interaction.guild.me.top_role:
+        return "❌ That role is higher than or equal to my highest role."
+    if interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
+        return "❌ You cannot manage a role higher than or equal to your highest role."
+    return None
+
+
 @role_group.command(name="add", description="Add a role to a member")
 @app_commands.describe(member="The member to give the role to", role="The role to assign")
 @app_commands.checks.has_permissions(manage_roles=True)
 async def role_add(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
-    if role >= interaction.guild.me.top_role:
-        await interaction.response.send_message("❌ That role is higher than or equal to my highest role.", ephemeral=True)
+    err = _validate_role_assignment(interaction, role)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
         return
     if role in member.roles:
         await interaction.response.send_message(f"❌ {member.mention} already has {role.mention}.", ephemeral=True)
@@ -256,8 +276,9 @@ async def role_add(interaction: discord.Interaction, member: discord.Member, rol
 @app_commands.describe(member="The member to remove the role from", role="The role to remove")
 @app_commands.checks.has_permissions(manage_roles=True)
 async def role_remove(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
-    if role >= interaction.guild.me.top_role:
-        await interaction.response.send_message("❌ That role is higher than or equal to my highest role.", ephemeral=True)
+    err = _validate_role_assignment(interaction, role)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
         return
     if role not in member.roles:
         await interaction.response.send_message(f"❌ {member.mention} doesn't have {role.mention}.", ephemeral=True)
@@ -270,8 +291,9 @@ async def role_remove(interaction: discord.Interaction, member: discord.Member, 
 @app_commands.describe(role="The role to assign to all members")
 @app_commands.checks.has_permissions(manage_roles=True)
 async def role_all(interaction: discord.Interaction, role: discord.Role):
-    if role >= interaction.guild.me.top_role:
-        await interaction.response.send_message("❌ That role is higher than or equal to my highest role.", ephemeral=True)
+    err = _validate_role_assignment(interaction, role)
+    if err:
+        await interaction.response.send_message(err, ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
     members = [m for m in interaction.guild.members if not m.bot and role not in m.roles]

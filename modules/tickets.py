@@ -192,7 +192,10 @@ class CloseTicketView(discord.ui.View):
         await interaction.response.send_message("🔒 Closing ticket in 5 seconds...")
         await asyncio.sleep(5)
 
-        owner_id = next((k for k, v in open_tickets.items() if int(v) == channel.id), None)
+        cfg = load_ticket_config()
+        gcfg = cfg.get(str(guild.id), {})
+        open_tickets = gcfg.get("open_tickets", {})
+        owner_id = next((k for k, v in open_tickets.items() if str(v) == str(channel.id)), None)
         if owner_id:
             del open_tickets[owner_id]
             gcfg["open_tickets"] = open_tickets
@@ -235,17 +238,24 @@ async def ticket_setup(
 @ticket_group.command(name="close", description="Close the current ticket channel")
 @app_commands.checks.has_permissions(manage_channels=True)
 async def ticket_close(interaction: discord.Interaction):
-    await interaction.response.send_message("🔒 Closing ticket in 5 seconds...")
     cfg = load_ticket_config()
     gcfg = cfg.get(str(interaction.guild.id), {})
     open_tickets = gcfg.get("open_tickets", {})
-    owner_id = next((k for k, v in open_tickets.items() if v == interaction.channel.id), None)
+    owner_id = next((k for k, v in open_tickets.items() if str(v) == str(interaction.channel.id)), None)
+    if not owner_id:
+        await interaction.response.send_message("❌ This channel is not an active ticket.", ephemeral=True)
+        return
+    await interaction.response.send_message("🔒 Closing ticket in 5 seconds...")
+    await asyncio.sleep(5)
+    cfg = load_ticket_config()
+    gcfg = cfg.get(str(interaction.guild.id), {})
+    open_tickets = gcfg.get("open_tickets", {})
+    owner_id = next((k for k, v in open_tickets.items() if str(v) == str(interaction.channel.id)), None)
     if owner_id:
         del open_tickets[owner_id]
         gcfg["open_tickets"] = open_tickets
         cfg[str(interaction.guild.id)] = gcfg
         save_ticket_config(cfg)
-    await asyncio.sleep(5)
     await interaction.channel.delete(reason=f"Ticket closed by {interaction.user}")
 
 

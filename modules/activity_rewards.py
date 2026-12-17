@@ -354,13 +354,14 @@ class ActivityRewardsClaimView(discord.ui.View):
                 "This channel will close automatically in **5 minutes**."
             )
 
-        button.disabled = True
-        button.label = "✅ Key Claimed"
-        # Also disable the close button now that the key is claimed
-        for child in self.children:
-            if getattr(child, "custom_id", None) == "activity_rewards_close_channel_button":
+        disabled_view = ActivityRewardsClaimView()
+        for child in disabled_view.children:
+            if getattr(child, "custom_id", None) == "activity_rewards_claim_key_button":
                 child.disabled = True
-        await interaction.response.edit_message(embed=embed, view=self)
+                child.label = "✅ Key Claimed"
+            elif getattr(child, "custom_id", None) == "activity_rewards_close_channel_button":
+                child.disabled = True
+        await interaction.response.edit_message(embed=embed, view=disabled_view)
         await interaction.followup.send(
             "🎉 Claim recorded. This key channel will auto-close in 5 minutes.",
             ephemeral=False,
@@ -405,9 +406,10 @@ class ActivityRewardsClaimView(discord.ui.View):
         state[str(interaction.guild.id)] = guild_state
         _save_state(state)
 
-        for child in self.children:
+        disabled_view = ActivityRewardsClaimView()
+        for child in disabled_view.children:
             child.disabled = True
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(view=disabled_view)
         await interaction.followup.send("🔒 Closing channel in 5 seconds...", ephemeral=False)
         await asyncio.sleep(5)
         try:

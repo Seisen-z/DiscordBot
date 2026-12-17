@@ -25,6 +25,7 @@ from discord.ext import commands, tasks
 from modules.utils import load_json, save_json
 
 _bot: commands.Bot | None = None
+_INFLIGHT_LISTINGS: set[int] = set()
 SETTINGS_FILE = "trading_settings"
 THREADS_FILE = "trading_threads"
 REP_FILE = "trading_reputation"
@@ -350,7 +351,7 @@ async def _on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if message.author.id == payload.user_id:
         await _remove_reaction()  # can't trade with yourself
         return
-    if _listing_has_trade(message.id):
+    if message.id in _INFLIGHT_LISTINGS or _listing_has_trade(message.id):
         await _remove_reaction()  # someone already took this listing
         return
 
@@ -358,6 +359,7 @@ async def _on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if partner is None:
         return
 
+    _INFLIGHT_LISTINGS.add(message.id)
     name = f"trade-{message.author.display_name}-{partner.display_name}"[:MAX_THREAD_NAME]
     try:
         thread = await channel.create_thread(
@@ -367,21 +369,25 @@ async def _on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         await thread.add_user(message.author)
         await thread.add_user(partner)
     except discord.HTTPException as exc:
+        _INFLIGHT_LISTINGS.discard(message.id)
         await _remove_reaction()
         print(f"[Trading] could not create thread in #{channel.name}: {exc}")
         return
 
-    _save_trade(thread.id, {
-        "guild_id": str(guild.id),
-        "channel_id": str(channel.id),
-        "message_id": str(message.id),
-        "owner_id": str(message.author.id),
-        "partner_id": str(partner.id),
-        "status": "open",
-        "confirmed": [],
-        "votes": {},
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    })
+    try:
+        _save_trade(thread.id, {
+            "guild_id": str(guild.id),
+            "channel_id": str(channel.id),
+            "message_id": str(message.id),
+            "owner_id": str(message.author.id),
+            "partner_id": str(partner.id),
+            "status": "open",
+            "confirmed": [],
+            "votes": {},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+    finally:
+        _INFLIGHT_LISTINGS.discard(message.id)
 
     # Mentioning a staff role is what pulls its members into a private thread.
     staff_mentions = " ".join(f"<@&{r}>" for r in settings["staff_role_ids"])
@@ -628,7 +634,7 @@ async def expire_trades_loop():
         return
     now = datetime.now(timezone.utc)
     trades = load_json(THREADS_FILE, {})
-    changed = False
+    expired_ids: list[str] = []
     for thread_id, trade in trades.items():
         if trade.get("status") != "open":
             continue
@@ -653,9 +659,7 @@ async def expire_trades_loop():
             print(f"[Trading] could not delete expired thread {thread_id}: {exc}")
             continue
 
-        trade["status"] = "cancelled"
-        trade["expired"] = True
-        changed = True
+        expired_ids.append(thread_id)
         # Let the listing be picked up again.
         try:
             channel = guild.get_channel(int(trade["channel_id"]))
@@ -663,8 +667,13 @@ async def expire_trades_loop():
             await msg.add_reaction(get_settings(guild.id)["emoji"])
         except Exception:
             pass
-    if changed:
-        save_json(THREADS_FILE, trades)
+    if expired_ids:
+        latest_trades = load_json(THREADS_FILE, {})
+        for tid in expired_ids:
+            if tid in latest_trades and isinstance(latest_trades[tid], dict):
+                latest_trades[tid]["status"] = "cancelled"
+                latest_trades[tid]["expired"] = True
+        save_json(THREADS_FILE, latest_trades)
 
 
 @expire_trades_loop.before_loop

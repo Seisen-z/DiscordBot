@@ -553,20 +553,23 @@ async def donation_check_loop():
 
         record["status"] = new_status
         record["finished_at"] = datetime.now(timezone.utc).isoformat()
-        orders[order_id] = record
         changed = True
-        # Persist before announcing so a crash can never announce the same donation twice.
-        save_json(ORDERS_FILE, orders)
+        # Re-load before persisting so newly submitted concurrent orders are never overwritten.
+        latest_orders = load_json(ORDERS_FILE, {})
+        latest_orders[order_id] = record
+        save_json(ORDERS_FILE, latest_orders)
         if new_status == "completed":
             captured = _to_decimal(record.get("captured_amount") or record["amount"], Decimal(0))
             total = _record_total(int(record["guild_id"]), record["user_id"], captured)
             await _announce(order_id, record, f"{captured:.2f}", total)
 
     if changed:
-        finished = [k for k, v in orders.items() if v.get("status") != "pending"]
-        for old in finished[:-KEEP_FINISHED_ORDERS]:
-            del orders[old]
-        save_json(ORDERS_FILE, orders)
+        latest_orders = load_json(ORDERS_FILE, {})
+        finished = [k for k, v in latest_orders.items() if v.get("status") != "pending"]
+        if len(finished) > KEEP_FINISHED_ORDERS:
+            for old in finished[:-KEEP_FINISHED_ORDERS]:
+                del latest_orders[old]
+            save_json(ORDERS_FILE, latest_orders)
 
 
 @donation_check_loop.before_loop
